@@ -4,6 +4,7 @@ import { Geolocation } from '@capacitor/geolocation';
 export interface UserCoords {
   lat: number;
   lng: number;
+  accuracy?: number;
   timestamp: number;
 }
 
@@ -16,8 +17,12 @@ export function getCachedUserCoords(): UserCoords | null {
   return cachedCoords;
 }
 
-export function setCachedUserCoords(lat: number, lng: number): UserCoords {
-  cachedCoords = { lat, lng, timestamp: Date.now() };
+export function setCachedUserCoords(
+  lat: number,
+  lng: number,
+  accuracy?: number
+): UserCoords {
+  cachedCoords = { lat, lng, accuracy, timestamp: Date.now() };
   return cachedCoords;
 }
 
@@ -40,7 +45,11 @@ export async function getUserCoords(forceRefresh = false): Promise<UserCoords> {
       enableHighAccuracy: true,
       timeout: 12000,
     });
-    return setCachedUserCoords(pos.coords.latitude, pos.coords.longitude);
+    return setCachedUserCoords(
+      pos.coords.latitude,
+      pos.coords.longitude,
+      pos.coords.accuracy
+    );
   }
 
   if (!navigator.geolocation) {
@@ -55,12 +64,15 @@ export async function getUserCoords(forceRefresh = false): Promise<UserCoords> {
     });
   });
 
-  return setCachedUserCoords(pos.coords.latitude, pos.coords.longitude);
+  return setCachedUserCoords(
+    pos.coords.latitude,
+    pos.coords.longitude,
+    pos.coords.accuracy
+  );
 }
 
 /**
- * Silent best-effort GPS lookup (used when opening a route from Search
- * to auto-expand the nearest stop without throwing errors if denied).
+ * Silent best-effort GPS lookup
  */
 export async function getSilentUserCoords(): Promise<UserCoords | null> {
   const cached = getCachedUserCoords();
@@ -76,11 +88,14 @@ export async function getSilentUserCoords(): Promise<UserCoords | null> {
         enableHighAccuracy: false,
         timeout: 5000,
       });
-      return setCachedUserCoords(pos.coords.latitude, pos.coords.longitude);
+      return setCachedUserCoords(
+        pos.coords.latitude,
+        pos.coords.longitude,
+        pos.coords.accuracy
+      );
     }
 
     if (!navigator.geolocation) return null;
-    // Check Permissions API if available so we don't nag unexpectedly
     if (navigator.permissions?.query) {
       const p = await navigator.permissions
         .query({ name: 'geolocation' as PermissionName })
@@ -95,8 +110,79 @@ export async function getSilentUserCoords(): Promise<UserCoords | null> {
         maximumAge: 120000,
       });
     });
-    return setCachedUserCoords(pos.coords.latitude, pos.coords.longitude);
+    return setCachedUserCoords(
+      pos.coords.latitude,
+      pos.coords.longitude,
+      pos.coords.accuracy
+    );
   } catch {
     return null;
   }
+}
+
+/**
+ * Live GPS position watcher for real-time map tracking (blue dot updates as user walks!)
+ */
+export function watchUserCoords(
+  onUpdate: (coords: UserCoords) => void
+): () => void {
+  let stopped = false;
+  let capWatchId: string | null = null;
+  let webWatchId: number | null = null;
+
+  // Immediately emit cached coords if fresh so blue dot appears right away
+  const cached = getCachedUserCoords();
+  if (cached) onUpdate(cached);
+
+  if (Capacitor.isNativePlatform()) {
+    Geolocation.checkPermissions()
+      .then(async (status) => {
+        if (stopped) return;
+        if (status.location !== 'granted' && status.coarseLocation !== 'granted') {
+          return;
+        }
+        const id = await Geolocation.watchPosition(
+          { enableHighAccuracy: true, timeout: 15000, maximumAge: 5000 },
+          (pos) => {
+            if (stopped || !pos) return;
+            const c = setCachedUserCoords(
+              pos.coords.latitude,
+              pos.coords.longitude,
+              pos.coords.accuracy
+            );
+            onUpdate(c);
+          }
+        );
+        if (stopped) {
+          Geolocation.clearWatch({ id }).catch(() => {});
+        } else {
+          capWatchId = id;
+        }
+      })
+      .catch(() => {});
+  } else if (navigator.geolocation) {
+    webWatchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        if (stopped) return;
+        const c = setCachedUserCoords(
+          pos.coords.latitude,
+          pos.coords.longitude,
+          pos.coords.accuracy
+        );
+        onUpdate(c);
+      },
+      () => {},
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 5000 }
+    );
+  }
+
+  return () => {
+    stopped = true;
+    if (capWatchId !== null) {
+      Geolocation.clearWatch({ id: capWatchId }).catch(() => {});
+    }
+    if (webWatchId !== null && navigator.geolocation) {
+      navigator.geolocation.clearWatch(webWatchId);
+    }
+  };
 }

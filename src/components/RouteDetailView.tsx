@@ -9,6 +9,7 @@ import {
   Clock,
   Coins,
   Loader2,
+  Map as MapIcon,
   MapPin,
   Navigation,
   RefreshCw,
@@ -24,6 +25,7 @@ import type {
   UnifiedRoute,
 } from '../types/transit';
 import {
+  enrichGmbStopsWithCoords,
   fetchBusRouteStops,
   fetchGmbRouteStops,
   fetchGmbVariants,
@@ -36,8 +38,14 @@ import {
   getRouteFareAndSchedule,
   type RouteFareSchedule,
 } from '../services/fareTimetable';
-import { getSilentUserCoords } from '../services/location';
+import {
+  getSilentUserCoords,
+  getUserCoords,
+  watchUserCoords,
+  type UserCoords,
+} from '../services/location';
 import { CompanyBadge, EtaRow } from './CompanyBadge';
+import { RouteMap } from './RouteMap';
 
 interface RouteDetailViewProps {
   route: UnifiedRoute;
@@ -141,6 +149,10 @@ export function RouteDetailView({
   const [fareSchedule, setFareSchedule] = useState<RouteFareSchedule | null>(null);
   const [showTimetable, setShowTimetable] = useState(false);
 
+  // Live Interactive Map & Real-Time User GPS tracking
+  const [showMap, setShowMap] = useState(true);
+  const [userCoords, setUserCoords] = useState<UserCoords | null>(null);
+
   // Nearest stop auto-detection
   const [nearestInfo, setNearestInfo] = useState<{
     seq: number;
@@ -200,6 +212,36 @@ export function RouteDetailView({
       gmbRouteSeq: route.gmbRouteSeq,
     };
   }, [route, gmbVariants, selectedVariantIdx, selectedGmbDirIdx]);
+
+  // Watch live GPS while inspecting a route so map blue dot & nearest distance update live!
+  useEffect(() => {
+    const stopWatch = watchUserCoords((coords) => {
+      setUserCoords(coords);
+    });
+    return stopWatch;
+  }, []);
+
+  // Recompute nearest stop dynamically as live GPS updates or GMB coords finish enriching
+  useEffect(() => {
+    if (!userCoords || stops.length === 0) return;
+    let closest: { seq: number; idx: number; nameTc: string; dist: number } | null = null;
+    for (let i = 0; i < stops.length; i++) {
+      const st = stops[i];
+      if (st.lat === undefined || st.lng === undefined) continue;
+      const d = haversineMeters(userCoords.lat, userCoords.lng, st.lat, st.lng);
+      if (!closest || d < closest.dist) {
+        closest = { seq: st.seq, idx: i, nameTc: st.nameTc, dist: d };
+      }
+    }
+    if (closest && closest.dist <= 25000) {
+      setNearestInfo({
+        seq: closest.seq,
+        index: closest.idx,
+        nameTc: closest.nameTc,
+        distanceMeters: Math.round(closest.dist),
+      });
+    }
+  }, [userCoords, stops]);
 
   // Load Fare & Timetable immediately from local bundle
   useEffect(() => {
@@ -368,6 +410,12 @@ export function RouteDetailView({
         setStops(list);
         setLoadingStops(false);
         autoFocusStop(list);
+        // Enrich GMB stops with official WGS84 coords in background so GMB routes show live maps too!
+        enrichGmbStopsWithCoords(list)
+          .then((enriched) => {
+            if (!cancelled) setStops(enriched);
+          })
+          .catch(() => {});
       })
       .catch((err) => {
         if (!cancelled) {
@@ -598,6 +646,18 @@ export function RouteDetailView({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={() => setShowMap((v) => !v)}
+              className={`p-2 rounded-xl transition active:scale-95 ${
+                showMap
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+              title={showMap ? '隱藏即時地圖' : '顯示即時地圖'}
+              aria-label={showMap ? '隱藏即時地圖' : '顯示即時地圖'}
+            >
+              <MapIcon className="w-4 h-4" />
+            </button>
             {oppositeRoute && (
               <button
                 onClick={() => onSelectRoute(oppositeRoute)}
@@ -764,6 +824,33 @@ export function RouteDetailView({
           )}
         </div>
       </div>
+
+      {/* Live Interactive Route Map (GPS Blue Dot + All Stops + Walking Distance) */}
+      {showMap && !loadingStops && stops.length > 0 && (
+        <RouteMap
+          co={route.co}
+          stops={stops}
+          selectedSeq={expandedSeq}
+          nearestSeq={nearestInfo?.seq ?? null}
+          userCoords={userCoords}
+          onSelectStop={(st) => {
+            if (expandedSeq !== st.seq) {
+              handleExpandStop(st);
+            }
+            setTimeout(() => {
+              stopRefs.current.get(st.seq)?.scrollIntoView({
+                behavior: 'smooth',
+                block: 'center',
+              });
+            }, 80);
+          }}
+          onRequestGps={() => {
+            getUserCoords(true)
+              .then((c) => setUserCoords(c))
+              .catch(() => {});
+          }}
+        />
+      )}
 
       {/* Stops Timeline List */}
       <div className="flex-1 overflow-y-auto px-3 py-3 space-y-2">

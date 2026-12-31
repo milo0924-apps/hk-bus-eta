@@ -748,6 +748,57 @@ export async function fetchGmbRouteStops(
   return stops;
 }
 
+/**
+ * Lazily enrich GMB stops with official WGS84 coordinates (cached 7 days in IndexedDB)
+ * so Green Minibus routes also display full interactive route maps!
+ */
+export async function enrichGmbStopsWithCoords(
+  stops: RouteStopItem[]
+): Promise<RouteStopItem[]> {
+  const cachedMap =
+    (await cacheGet<Record<string, { lat: number; lng: number }>>('gmb_stop_coords_v1'))
+      ?.value || {};
+  let updated = false;
+
+  const missingIds = Array.from(
+    new Set(
+      stops
+        .filter((s) => s.lat === undefined && !cachedMap[s.stopId])
+        .map((s) => s.stopId)
+    )
+  );
+
+  const BATCH = 6;
+  for (let i = 0; i < missingIds.length; i += BATCH) {
+    const slice = missingIds.slice(i, i + BATCH);
+    await Promise.all(
+      slice.map(async (id) => {
+        try {
+          const json = await fetchJson<{
+            data?: { coordinates?: { wgs84?: { latitude: number; longitude: number } } };
+          }>(`${GMB_BASE}/stop/${encodeURIComponent(id)}`, 10000);
+          const wgs = json.data?.coordinates?.wgs84;
+          if (wgs && typeof wgs.latitude === 'number' && typeof wgs.longitude === 'number') {
+            cachedMap[id] = { lat: wgs.latitude, lng: wgs.longitude };
+            updated = true;
+          }
+        } catch {
+          // Ignore single stop coord failure
+        }
+      })
+    );
+  }
+
+  if (updated) {
+    await cacheSet('gmb_stop_coords_v1', cachedMap, TTL_7D);
+  }
+
+  return stops.map((s) => {
+    const c = cachedMap[s.stopId];
+    return c ? { ...s, lat: c.lat, lng: c.lng } : s;
+  });
+}
+
 // ============================================================
 // 5. Real-Time ETA Fetching (KMB, CTB, Joint KMB+CTB, GMB)
 // ============================================================
