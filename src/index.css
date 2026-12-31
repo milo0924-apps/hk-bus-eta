@@ -74,6 +74,16 @@
 .leaflet-container {
   font-family: inherit;
   z-index: 0;
+  background: #e2e8f0;
+}
+
+.dark .leaflet-container {
+  background: #0f172a;
+}
+
+/* Transform official HK LandsD light tiles into sleek OLED dark mode without affecting markers/lines */
+.dark .hk-map-dark .leaflet-tile-pane {
+  filter: invert(92%) hue-rotate(180deg) brightness(0.88) contrast(0.96) saturate(0.85);
 }
 
 .leaflet-tooltip.hkbus-tooltip {

@@ -93,7 +93,7 @@ export function RouteMap({
 }: RouteMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const tileLayerRef = useRef<L.TileLayer | null>(null);
+  const tileLayerRef = useRef<L.LayerGroup | null>(null);
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
   const userLayerRef = useRef<L.LayerGroup | null>(null);
   const didInitialFitRef = useRef(false);
@@ -162,7 +162,7 @@ export function RouteMap({
     };
   }, []);
 
-  // Update tile layer when dark/light theme changes
+  // Load official Hong Kong Government Lands Department GeoInfo Map tiles (100% free, zero API key, Traditional Chinese labels!)
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -171,25 +171,34 @@ export function RouteMap({
       map.removeLayer(tileLayerRef.current);
     }
 
-    const tileUrl = darkTheme
-      ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
-      : 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
+    const baseLayer = L.tileLayer(
+      'https://mapapi.geodata.gov.hk/gs/api/v1.0.0/xyz/basemap/WGS84/{z}/{x}/{y}.png',
+      { maxZoom: 19, minZoom: 10 }
+    );
+    const tcLabelLayer = L.tileLayer(
+      'https://mapapi.geodata.gov.hk/gs/api/v1.0.0/xyz/label/hk/tc/WGS84/{z}/{x}/{y}.png',
+      { maxZoom: 19, minZoom: 10 }
+    );
 
-    tileLayerRef.current = L.tileLayer(tileUrl, {
-      subdomains: 'abcd',
-      maxZoom: 19,
-    }).addTo(map);
-  }, [darkTheme]);
+    tileLayerRef.current = L.layerGroup([baseLayer, tcLabelLayer]).addTo(map);
+  }, []);
 
-  // Invalidate map size when height toggles or container resizes (Z Fold 6 fold/unfold!)
+  // Automatically resize Leaflet whenever map container resizes (split drag, fullscreen toggle, or Z Fold 6 fold/unfold!)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map) return;
-    const t = setTimeout(() => map.invalidateSize(), 180);
+    const el = containerRef.current;
+    if (!map || !el) return;
+    const t = setTimeout(() => map.invalidateSize(), 160);
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => map.invalidateSize())
+        : null;
+    ro?.observe(el);
     const onResize = () => map.invalidateSize();
     window.addEventListener('resize', onResize);
     return () => {
       clearTimeout(t);
+      ro?.disconnect();
       window.removeEventListener('resize', onResize);
     };
   }, [tall]);
@@ -356,8 +365,8 @@ export function RouteMap({
   return (
     <div
       className={`relative shrink-0 border-b border-slate-200 dark:border-slate-800 bg-slate-200 dark:bg-slate-900 transition-all duration-200 ${
-        tall ? 'h-[340px]' : 'h-[210px] md:h-[245px]'
-      }`}
+        darkTheme ? 'hk-map-dark' : ''
+      } ${tall ? 'h-[340px]' : 'h-[215px] md:h-[250px]'}`}
     >
       <div ref={containerRef} className="w-full h-full" />
 

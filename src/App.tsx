@@ -109,6 +109,77 @@ export default function App() {
   const [selectedRoute, setSelectedRoute] = useState<UnifiedRoute | null>(null);
   const [selectedStopId, setSelectedStopId] = useState<string | undefined>(undefined);
 
+  // Wide-screen (Z Fold 6 unfolded / Tablet / PC) detail mode & draggable split width
+  // Default: Full-screen detail on Z Fold 6 unfolded (< 1100px) so it's never cramped;
+  // user can 1-tap toggle Split Screen and drag the divider freely!
+  const [wideDetailFull, setWideDetailFull] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('hkbus_wide_detail_full');
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+    } catch {
+      // Ignore
+    }
+    return typeof window !== 'undefined' ? window.innerWidth < 1100 : true;
+  });
+  const [splitLeftPct, setSplitLeftPct] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem('hkbus_split_pct'));
+      if (!Number.isNaN(v) && v >= 28 && v <= 65) return v;
+    } catch {
+      // Ignore
+    }
+    return 40;
+  });
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const mainContainerRef = useRef<HTMLElement | null>(null);
+
+  const toggleWideDetailFull = () => {
+    setWideDetailFull((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('hkbus_wide_detail_full', next ? '1' : '0');
+      } catch {
+        // Ignore
+      }
+      return next;
+    });
+  };
+
+  // Drag handler for resizable split-screen divider
+  useEffect(() => {
+    if (!draggingSplit) return;
+    const onMove = (clientX: number) => {
+      const el = mainContainerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = ((clientX - rect.left) / rect.width) * 100;
+      const clamped = Math.max(28, Math.min(62, Math.round(pct)));
+      setSplitLeftPct(clamped);
+    };
+    const onPointerMove = (e: PointerEvent) => onMove(e.clientX);
+    const onPointerUp = () => {
+      setDraggingSplit(false);
+      setSplitLeftPct((cur) => {
+        try {
+          localStorage.setItem('hkbus_split_pct', String(cur));
+        } catch {
+          // Ignore
+        }
+        return cur;
+      });
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [draggingSplit]);
+
   // Onboarding / User Guide modal (auto-shown on first web visit)
   const [guideOpen, setGuideOpen] = useState(false);
   const [isFirstVisitGuide, setIsFirstVisitGuide] = useState(false);
@@ -529,7 +600,8 @@ export default function App() {
   };
 
   const showDualPane = layout.isExpanded && tab !== 'settings';
-  const showSplitDetail = showDualPane && selectedRoute !== null;
+  const showWideFullDetail = showDualPane && selectedRoute !== null && wideDetailFull;
+  const showSplitDetail = showDualPane && selectedRoute !== null && !wideDetailFull;
   const showMobileDetail = !layout.isExpanded && selectedRoute !== null;
   const showApkUpdateBanner =
     Boolean(updateInfo?.hasUpdate) && !dismissedUpdateBanner;
@@ -697,7 +769,7 @@ export default function App() {
          ====================================================== */}
       <div className="flex-1 flex flex-col min-w-0 h-full">
         {/* Top App Bar */}
-        {!showMobileDetail && (
+        {!showMobileDetail && !showWideFullDetail && (
           <header className="shrink-0 safe-top bg-white/90 dark:bg-slate-900/90 backdrop-blur border-b border-slate-200 dark:border-slate-800">
             <div className="h-13 px-4 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
@@ -800,54 +872,79 @@ export default function App() {
           </header>
         )}
 
-        {/* Body (Keep tab view mounted underneath on mobile so Planner/Nearby/Search never reset on Back!) */}
-        <main className="flex-1 flex min-h-0 overflow-hidden relative">
+        {/* Body (Keep tab view mounted underneath so Planner/Nearby/Search never reset on Back!) */}
+        <main
+          ref={mainContainerRef}
+          className={`flex-1 flex min-h-0 overflow-hidden relative ${
+            draggingSplit ? 'select-none' : ''
+          }`}
+        >
           {showDualPane ? (
             <>
               <div
+                style={
+                  showSplitDetail
+                    ? { width: `${splitLeftPct}%` }
+                    : undefined
+                }
                 className={`h-full min-h-0 ${
-                  showSplitDetail ||
-                  tab === 'search' ||
-                  tab === 'planner' ||
-                  tab === 'nearby'
-                    ? 'w-[370px] lg:w-[420px] shrink-0 border-r border-slate-200 dark:border-slate-800'
-                    : 'flex-1'
+                  showWideFullDetail
+                    ? 'hidden'
+                    : showSplitDetail
+                      ? 'shrink-0'
+                      : 'flex-1'
                 }`}
               >
                 {renderMainTabContent()}
               </div>
 
-              {(showSplitDetail ||
-                tab === 'search' ||
-                tab === 'planner' ||
-                tab === 'nearby') && (
-                <div className="flex-1 h-full min-w-0 min-h-0">
-                  {selectedRoute ? (
-                    <RouteDetailView
-                      route={selectedRoute}
-                      allRoutes={routes}
-                      initialStopId={selectedStopId}
-                      favorites={favorites}
-                      settings={settings}
-                      refreshTick={refreshTick}
-                      showBackButton={false}
-                      onBack={handleCloseRoute}
-                      onSelectRoute={(r) => handleSelectRoute(r)}
-                      onToggleFavorite={handleToggleFavorite}
-                    />
-                  ) : (
-                    <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-400">
-                      <div className="w-16 h-16 rounded-3xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-center mb-4">
-                        <Bus className="w-8 h-8 text-amber-500/80" />
-                      </div>
-                      <div className="font-bold text-base text-slate-700 dark:text-slate-200">
-                        摺疊屏雙欄預覽模式
-                      </div>
-                      <p className="text-xs text-slate-400 mt-1.5 max-w-xs leading-relaxed">
-                        喺左側搜尋路線、附近車站或點到點規劃，點擊任何巴士／小巴即刻喺右側展開分段收費、首尾班車更表及實時到站時間！
-                      </p>
-                    </div>
-                  )}
+              {/* Touch-Friendly Resizable Divider Handle in Split Mode */}
+              {showSplitDetail && (
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="左右拖拉調整闊度"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    setDraggingSplit(true);
+                  }}
+                  className={`w-3 shrink-0 cursor-col-resize touch-none flex items-center justify-center group transition ${
+                    draggingSplit
+                      ? 'bg-amber-500/25'
+                      : 'bg-slate-200/70 dark:bg-slate-800/90 hover:bg-amber-500/20'
+                  }`}
+                >
+                  <div
+                    className={`w-1 h-12 rounded-full transition ${
+                      draggingSplit
+                        ? 'bg-amber-500 h-20'
+                        : 'bg-slate-400/70 dark:bg-slate-600 group-hover:bg-amber-500'
+                    }`}
+                  />
+                </div>
+              )}
+
+              {(showSplitDetail || showWideFullDetail) && selectedRoute && (
+                <div
+                  className={`flex-1 h-full min-w-0 min-h-0 ${
+                    showWideFullDetail ? 'safe-top' : ''
+                  }`}
+                >
+                  <RouteDetailView
+                    route={selectedRoute}
+                    allRoutes={routes}
+                    initialStopId={selectedStopId}
+                    favorites={favorites}
+                    settings={settings}
+                    refreshTick={refreshTick}
+                    showBackButton={showWideFullDetail}
+                    canToggleSplit={true}
+                    isFullWidthDetail={showWideFullDetail}
+                    onToggleFullWidthDetail={toggleWideDetailFull}
+                    onBack={handleCloseRoute}
+                    onSelectRoute={(r) => handleSelectRoute(r)}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
                 </div>
               )}
             </>

@@ -8,9 +8,11 @@ import {
   ChevronUp,
   Clock,
   Coins,
+  Columns2,
   Loader2,
   Map as MapIcon,
   MapPin,
+  Maximize2,
   Navigation,
   RefreshCw,
   Route as RouteIcon,
@@ -55,6 +57,9 @@ interface RouteDetailViewProps {
   settings: AppSettings;
   refreshTick: number;
   showBackButton: boolean;
+  canToggleSplit?: boolean;
+  isFullWidthDetail?: boolean;
+  onToggleFullWidthDetail?: () => void;
   onBack: () => void;
   onSelectRoute: (route: UnifiedRoute) => void;
   onToggleFavorite: (item: Omit<FavoriteItem, 'addedAt'>) => void;
@@ -132,6 +137,9 @@ export function RouteDetailView({
   settings,
   refreshTick,
   showBackButton,
+  canToggleSplit,
+  isFullWidthDetail,
+  onToggleFullWidthDetail,
   onBack,
   onSelectRoute,
   onToggleFavorite,
@@ -646,6 +654,25 @@ export function RouteDetailView({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {canToggleSplit && onToggleFullWidthDetail && (
+              <button
+                onClick={onToggleFullWidthDetail}
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 active:scale-95 transition"
+                title={isFullWidthDetail ? '切換為左右分屏（可拖拉闊度）' : '放大至全屏顯示'}
+              >
+                {isFullWidthDetail ? (
+                  <>
+                    <Columns2 className="w-3.5 h-3.5" />
+                    <span>分屏</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    <span>全屏</span>
+                  </>
+                )}
+              </button>
+            )}
             <button
               onClick={() => setShowMap((v) => !v)}
               className={`p-2 rounded-xl transition active:scale-95 ${
