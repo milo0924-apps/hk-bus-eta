@@ -1,5 +1,5 @@
-export const APP_VERSION = '1.3.2';
-export const APP_VERSION_CODE = 6;
+export const APP_VERSION = '1.3.3';
+export const APP_VERSION_CODE = 7;
 export const GITHUB_REPO = 'milo0924-apps/hk-bus-eta';
 export const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
 export const GITHUB_RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;

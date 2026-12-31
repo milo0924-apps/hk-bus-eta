@@ -29,12 +29,15 @@ import { loadRouteCatalog } from './services/transitApi';
 import {
   loadFavorites,
   loadGroups,
+  loadLastSearchState,
   loadRecentSearches,
   loadSettings,
   saveFavorites,
   saveGroups,
+  saveLastSearchState,
   saveRecentSearch,
   saveSettings,
+  type SavedSearchState,
 } from './services/storage';
 import { checkForAppUpdate, type ReleaseUpdateInfo } from './services/updater';
 import { ensureFareDatasetLoaded } from './services/fareTimetable';
@@ -93,7 +96,16 @@ export default function App() {
   const [activeGroupId, setActiveGroupId] = useState<string>('ALL');
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
   const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
-  const [searchQuery, setSearchQuery] = useState('');
+  const initialSearch = loadLastSearchState();
+  const [searchQuery, setSearchQuery] = useState(initialSearch.query);
+  const [searchFilter, setSearchFilter] = useState<SavedSearchState['filter']>(
+    initialSearch.filter
+  );
+
+  // Persist last search query & filter across tab switches and app restarts
+  useEffect(() => {
+    saveLastSearchState({ query: searchQuery, filter: searchFilter });
+  }, [searchQuery, searchFilter]);
 
   // Shared text from Google Maps (Android Share Intent or PWA Share Target)
   const [sharedText, setSharedText] = useState('');
@@ -596,9 +608,11 @@ export default function App() {
             catalogStatus={catalogStatus}
             loadingCatalog={loadingCatalog}
             query={searchQuery}
+            filter={searchFilter}
             recentSearches={recentSearches}
             selectedRouteId={selectedRoute?.id}
             onQueryChange={setSearchQuery}
+            onFilterChange={setSearchFilter}
             onSelectRoute={(r) => handleSelectRoute(r)}
           />
         );
@@ -841,25 +855,9 @@ export default function App() {
           </header>
         )}
 
-        {/* Body */}
-        <main className="flex-1 flex min-h-0 overflow-hidden">
-          {showMobileDetail ? (
-            <div className="w-full h-full safe-top">
-              <RouteDetailView
-                route={selectedRoute!}
-                allRoutes={routes}
-                initialStopId={selectedStopId}
-                favorites={favorites}
-                groups={groups}
-                settings={settings}
-                refreshTick={refreshTick}
-                showBackButton={true}
-                onBack={handleCloseRoute}
-                onSelectRoute={(r) => handleSelectRoute(r)}
-                onToggleFavorite={handleToggleFavorite}
-              />
-            </div>
-          ) : showDualPane ? (
+        {/* Body (Keep tab view mounted underneath on mobile so Planner/Nearby/Search never reset on Back!) */}
+        <main className="flex-1 flex min-h-0 overflow-hidden relative">
+          {showDualPane ? (
             <>
               <div
                 className={`h-full min-h-0 ${
@@ -910,7 +908,32 @@ export default function App() {
               )}
             </>
           ) : (
-            <div className="w-full h-full min-h-0">{renderMainTabContent()}</div>
+            <>
+              <div
+                className={`w-full h-full min-h-0 ${
+                  showMobileDetail ? 'hidden' : 'block'
+                }`}
+              >
+                {renderMainTabContent()}
+              </div>
+              {showMobileDetail && selectedRoute && (
+                <div className="w-full h-full safe-top">
+                  <RouteDetailView
+                    route={selectedRoute}
+                    allRoutes={routes}
+                    initialStopId={selectedStopId}
+                    favorites={favorites}
+                    groups={groups}
+                    settings={settings}
+                    refreshTick={refreshTick}
+                    showBackButton={true}
+                    onBack={handleCloseRoute}
+                    onSelectRoute={(r) => handleSelectRoute(r)}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                </div>
+              )}
+            </>
           )}
         </main>
 

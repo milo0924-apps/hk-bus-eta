@@ -28,6 +28,10 @@ import {
   type PlaceSuggestion,
   type PointToPointRecommendation,
 } from '../services/plannerApi';
+import {
+  loadLastPlannerState,
+  saveLastPlannerState,
+} from '../services/storage';
 import { CompanyBadge } from './CompanyBadge';
 
 interface PlannerViewProps {
@@ -43,10 +47,25 @@ export function PlannerView({
   onClearSharedText,
   onOpenRoute,
 }: PlannerViewProps) {
-  const [originQuery, setOriginQuery] = useState('');
-  const [destQuery, setDestQuery] = useState('');
-  const [originPlace, setOriginPlace] = useState<PlaceSuggestion | null>(null);
-  const [destPlace, setDestPlace] = useState<PlaceSuggestion | null>(null);
+  const savedInitial = useMemo(() => loadLastPlannerState(), []);
+  const [originQuery, setOriginQuery] = useState(savedInitial?.originQuery || '');
+  const [destQuery, setDestQuery] = useState(savedInitial?.destQuery || '');
+  const [originPlace, setOriginPlace] = useState<PlaceSuggestion | null>(
+    savedInitial?.originPlace || null
+  );
+  const [destPlace, setDestPlace] = useState<PlaceSuggestion | null>(
+    savedInitial?.destPlace || null
+  );
+
+  // Persist last point-to-point inputs & coordinates so user never has to re-enter them
+  useEffect(() => {
+    saveLastPlannerState({
+      originQuery,
+      destQuery,
+      originPlace,
+      destPlace,
+    });
+  }, [originQuery, destQuery, originPlace, destPlace]);
 
   const [activeField, setActiveField] = useState<'origin' | 'dest' | null>(null);
   const [suggestions, setSuggestions] = useState<PlaceSuggestion[]>(QUICK_HK_PLACES);

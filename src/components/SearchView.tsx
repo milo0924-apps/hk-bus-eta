@@ -1,18 +1,21 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { ChevronRight, Loader2, Search, X } from 'lucide-react';
 import type { CatalogStatus, UnifiedRoute } from '../types/transit';
+import type { SavedSearchState } from '../services/storage';
 import { CompanyBadge } from './CompanyBadge';
 
-type FilterMode = 'ALL' | 'KMB' | 'CTB' | 'GMB' | 'JOINT';
+export type FilterMode = SavedSearchState['filter'];
 
 interface SearchViewProps {
   routes: UnifiedRoute[];
   catalogStatus: CatalogStatus;
   loadingCatalog: boolean;
   query: string;
+  filter: FilterMode;
   recentSearches: string[];
   selectedRouteId?: string;
   onQueryChange: (q: string) => void;
+  onFilterChange: (f: FilterMode) => void;
   onSelectRoute: (route: UnifiedRoute) => void;
 }
 
@@ -29,12 +32,13 @@ export function SearchView({
   catalogStatus,
   loadingCatalog,
   query,
+  filter,
   recentSearches,
   selectedRouteId,
   onQueryChange,
+  onFilterChange,
   onSelectRoute,
 }: SearchViewProps) {
-  const [filter, setFilter] = useState<FilterMode>('ALL');
 
   const filtered = useMemo(() => {
     const q = query.trim().toUpperCase();
@@ -99,7 +103,7 @@ export function SearchView({
           {FILTER_TABS.map((tab) => (
             <button
               key={tab.id}
-              onClick={() => setFilter(tab.id)}
+              onClick={() => onFilterChange(tab.id)}
               className={`shrink-0 text-xs px-3 py-1.5 rounded-full font-semibold transition ${
                 filter === tab.id
                   ? 'bg-amber-500 text-slate-950'

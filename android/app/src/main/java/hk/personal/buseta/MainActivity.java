@@ -4,6 +4,7 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.webkit.WebSettings;
 import androidx.activity.EdgeToEdge;
 import com.getcapacitor.BridgeActivity;
 import org.json.JSONObject;
@@ -17,6 +18,15 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ApkUpdaterPlugin.class);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+
+        // Disable pinch-to-zoom and zoom controls inside the Android WebView
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            WebSettings webSettings = getBridge().getWebView().getSettings();
+            webSettings.setSupportZoom(false);
+            webSettings.setBuiltInZoomControls(false);
+            webSettings.setDisplayZoomControls(false);
+        }
+
         extractShareIntent(getIntent());
         if (pendingSharedText != null) {
             dispatchSharedTextWithDelay(pendingSharedText, 1200);

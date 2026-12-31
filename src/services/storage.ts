@@ -4,6 +4,50 @@ const FAVORITES_KEY = 'hkbus_favorites_v1';
 const GROUPS_KEY = 'hkbus_groups_v1';
 const SETTINGS_KEY = 'hkbus_settings_v1';
 const RECENT_KEY = 'hkbus_recent_v1';
+const LAST_SEARCH_KEY = 'hkbus_last_search_v1';
+const LAST_PLANNER_KEY = 'hkbus_last_planner_v1';
+
+export interface SavedSearchState {
+  query: string;
+  filter: 'ALL' | 'KMB' | 'CTB' | 'GMB' | 'JOINT';
+}
+
+export interface SavedPlannerState {
+  originQuery: string;
+  destQuery: string;
+  originPlace: {
+    id: string;
+    name: string;
+    subtitle: string;
+    lat: number;
+    lng: number;
+    source: 'gps' | 'osm' | 'stop' | 'preset';
+  } | null;
+  destPlace: {
+    id: string;
+    name: string;
+    subtitle: string;
+    lat: number;
+    lng: number;
+    source: 'gps' | 'osm' | 'stop' | 'preset';
+  } | null;
+}
+
+export function loadLastSearchState(): SavedSearchState {
+  return safeRead<SavedSearchState>(LAST_SEARCH_KEY, { query: '', filter: 'ALL' });
+}
+
+export function saveLastSearchState(state: SavedSearchState): void {
+  safeWrite(LAST_SEARCH_KEY, state);
+}
+
+export function loadLastPlannerState(): SavedPlannerState | null {
+  return safeRead<SavedPlannerState | null>(LAST_PLANNER_KEY, null);
+}
+
+export function saveLastPlannerState(state: SavedPlannerState): void {
+  safeWrite(LAST_PLANNER_KEY, state);
+}
 
 export const DEFAULT_GROUPS: FavoriteGroup[] = [
   { id: 'work', name: '返工' },
