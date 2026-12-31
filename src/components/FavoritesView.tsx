@@ -1,71 +1,48 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
-  FolderPlus,
   Loader2,
   Plus,
   Search,
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import type {
-  AppSettings,
-  EtaEntry,
-  FavoriteGroup,
-  FavoriteItem,
-} from '../types/transit';
+import type { AppSettings, EtaEntry, FavoriteItem } from '../types/transit';
 import { fetchUnifiedStopEta } from '../services/transitApi';
 import { CompanyBadge, EtaRow } from './CompanyBadge';
 
 interface FavoritesViewProps {
   favorites: FavoriteItem[];
-  groups: FavoriteGroup[];
-  activeGroupId: string;
   settings: AppSettings;
   refreshTick: number;
   isWideGrid: boolean;
-  onSelectGroup: (groupId: string) => void;
-  onAddGroup: (name: string) => void;
   onOpenFavorite: (fav: FavoriteItem) => void;
   onRemoveFavorite: (id: string) => void;
   onMoveFavorite: (id: string, dir: 'up' | 'down') => void;
-  onChangeFavoriteGroup: (id: string, groupId: string) => void;
   onGoSearch: (prefill?: string) => void;
 }
 
 export function FavoritesView({
   favorites,
-  groups,
-  activeGroupId,
   settings,
   refreshTick,
   isWideGrid,
-  onSelectGroup,
-  onAddGroup,
   onOpenFavorite,
   onRemoveFavorite,
   onMoveFavorite,
-  onChangeFavoriteGroup,
   onGoSearch,
 }: FavoritesViewProps) {
   const [etaMap, setEtaMap] = useState<Map<string, EtaEntry[]>>(new Map());
   const [loadingMap, setLoadingMap] = useState<Set<string>>(new Set());
   const [editing, setEditing] = useState(false);
-  const [addingGroup, setAddingGroup] = useState(false);
-  const [newGroupName, setNewGroupName] = useState('');
-
-  const visibleFavorites = useMemo(() => {
-    if (activeGroupId === 'ALL') return favorites;
-    return favorites.filter((f) => f.groupId === activeGroupId);
-  }, [favorites, activeGroupId]);
 
   const refreshAllVisible = useCallback(async () => {
-    if (visibleFavorites.length === 0) return;
-    setLoadingMap(new Set(visibleFavorites.map((f) => f.id)));
+    if (favorites.length === 0) return;
+    setLoadingMap(new Set(favorites.map((f) => f.id)));
 
     await Promise.all(
-      visibleFavorites.map(async (fav) => {
+      favorites.map(async (fav) => {
         try {
           const list = await fetchUnifiedStopEta({
             co: fav.co,
@@ -96,115 +73,48 @@ export function FavoritesView({
         }
       })
     );
-  }, [visibleFavorites]);
+  }, [favorites]);
 
   useEffect(() => {
     refreshAllVisible();
   }, [refreshAllVisible, refreshTick]);
 
-  const handleCreateGroup = (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = newGroupName.trim();
-    if (!clean) return;
-    onAddGroup(clean);
-    setNewGroupName('');
-    setAddingGroup(false);
-  };
-
   return (
     <div className="flex flex-col h-full">
-      {/* Group Filter Bar */}
-      <div className="shrink-0 px-3.5 pt-2.5 pb-2 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/70 backdrop-blur">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
-            <button
-              onClick={() => onSelectGroup('ALL')}
-              className={`shrink-0 text-xs px-3 py-1.5 rounded-full font-semibold transition ${
-                activeGroupId === 'ALL'
-                  ? 'bg-amber-500 text-slate-950 shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              全部 ({favorites.length})
-            </button>
-            {groups.map((g) => {
-              const count = favorites.filter((f) => f.groupId === g.id).length;
-              return (
-                <button
-                  key={g.id}
-                  onClick={() => onSelectGroup(g.id)}
-                  className={`shrink-0 text-xs px-3 py-1.5 rounded-full font-semibold transition ${
-                    activeGroupId === g.id
-                      ? 'bg-amber-500 text-slate-950 shadow-sm'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                  }`}
-                >
-                  {g.name}
-                  {count > 0 ? ` (${count})` : ''}
-                </button>
-              );
-            })}
-            <button
-              onClick={() => setAddingGroup((v) => !v)}
-              className="shrink-0 p-1.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-amber-500 transition"
-              title="新增分組"
-            >
-              <FolderPlus className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          {favorites.length > 0 && (
-            <button
-              onClick={() => setEditing((v) => !v)}
-              className={`shrink-0 text-xs px-2.5 py-1 rounded-lg font-medium transition ${
-                editing
-                  ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400'
-                  : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              {editing ? '完成' : '編輯'}
-            </button>
-          )}
+      {/* Compact Header Strip when user has favorites */}
+      {favorites.length > 0 && (
+        <div className="shrink-0 px-4 py-2 border-b border-slate-200/80 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/70 backdrop-blur flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+            已收藏 {favorites.length} 個常用車站
+          </span>
+          <button
+            onClick={() => setEditing((v) => !v)}
+            className={`text-xs px-2.5 py-1 rounded-lg font-semibold transition ${
+              editing
+                ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400'
+                : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            {editing ? '完成排序' : '排序／管理'}
+          </button>
         </div>
-
-        {addingGroup && (
-          <form onSubmit={handleCreateGroup} className="mt-2 flex items-center gap-2">
-            <input
-              type="text"
-              value={newGroupName}
-              onChange={(e) => setNewGroupName(e.target.value)}
-              placeholder="例如：週末、屋企、地鐵轉乘..."
-              maxLength={12}
-              autoFocus
-              className="flex-1 text-xs px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white border border-slate-200 dark:border-slate-700 focus:outline-none focus:border-amber-500"
-            />
-            <button
-              type="submit"
-              className="text-xs px-3 py-1.5 rounded-xl bg-amber-500 text-slate-950 font-bold"
-            >
-              新增
-            </button>
-          </form>
-        )}
-      </div>
+      )}
 
       {/* Favorite Cards */}
       <div className="flex-1 overflow-y-auto p-3.5">
-        {visibleFavorites.length === 0 ? (
+        {favorites.length === 0 ? (
           <div className="max-w-md mx-auto mt-10 text-center space-y-5">
             <div className="w-16 h-16 mx-auto rounded-3xl bg-gradient-to-br from-red-500/20 via-amber-500/20 to-emerald-500/20 border border-amber-500/30 flex items-center justify-center">
               <Sparkles className="w-8 h-8 text-amber-500" />
             </div>
             <div>
               <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-                {favorites.length === 0
-                  ? '仲未收藏常用車站'
-                  : '呢個分組暫時未有車站'}
+                仲未收藏常用車站
               </h2>
               <p className="mt-1.5 text-sm text-slate-500 dark:text-slate-400 leading-relaxed">
-                搵一條你每日搭嘅九巴、城巴或專線小巴路線，撳車站隔離粒星{' '}
+                搵一條你每日搭嘅九巴、城巴或專線小巴路線，直接撳車站隔離粒星{' '}
                 <span className="text-amber-500 font-bold">★</span>{' '}
-                收藏，下次一開 App 即刻睇到站時間，完全零廣告！
+                一按即變最愛，下次打開即刻睇實時到站時間！
               </p>
             </div>
             <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5">
@@ -237,10 +147,9 @@ export function FavoritesView({
               isWideGrid ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3' : 'grid-cols-1'
             }`}
           >
-            {visibleFavorites.map((fav) => {
+            {favorites.map((fav) => {
               const etas = etaMap.get(fav.id) || [];
               const isLoading = loadingMap.has(fav.id) && etas.length === 0;
-              const groupObj = groups.find((g) => g.id === fav.groupId);
 
               return (
                 <div
@@ -265,11 +174,6 @@ export function FavoritesView({
                           gmbRegion={fav.gmbRegion}
                           compact
                         />
-                        {activeGroupId === 'ALL' && groupObj && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
-                            {groupObj.name}
-                          </span>
-                        )}
                       </div>
                       <div className="mt-1.5 font-bold text-sm text-slate-900 dark:text-slate-100 truncate">
                         {fav.stopNameTc}
@@ -329,43 +233,28 @@ export function FavoritesView({
 
                   {/* Edit Controls */}
                   {editing && (
-                    <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2">
-                      <select
-                        value={fav.groupId}
-                        onChange={(e) =>
-                          onChangeFavoriteGroup(fav.id, e.target.value)
-                        }
-                        className="text-xs px-2 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700"
+                    <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-end gap-1.5">
+                      <button
+                        onClick={() => onMoveFavorite(fav.id, 'up')}
+                        className="p-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                        title="上移"
                       >
-                        {groups.map((g) => (
-                          <option key={g.id} value={g.id}>
-                            分組：{g.name}
-                          </option>
-                        ))}
-                      </select>
-                      <div className="flex items-center gap-1">
-                        <button
-                          onClick={() => onMoveFavorite(fav.id, 'up')}
-                          className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
-                          title="上移"
-                        >
-                          <ArrowUp className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => onMoveFavorite(fav.id, 'down')}
-                          className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
-                          title="下移"
-                        >
-                          <ArrowDown className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => onRemoveFavorite(fav.id)}
-                          className="p-1.5 rounded-lg bg-red-500/10 text-red-500"
-                          title="移除"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                        <ArrowUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => onMoveFavorite(fav.id, 'down')}
+                        className="p-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                        title="下移"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => onRemoveFavorite(fav.id)}
+                        className="p-2 rounded-lg bg-red-500/10 text-red-500"
+                        title="移除"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   )}
                 </div>

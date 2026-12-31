@@ -14,13 +14,11 @@ import {
   Smartphone,
   Sparkles,
   Sun,
-  Trash2,
   Upload,
 } from 'lucide-react';
 import type {
   AppSettings,
   CatalogStatus,
-  FavoriteGroup,
   ThemeMode,
 } from '../types/transit';
 import type { ReleaseUpdateInfo } from '../services/updater';
@@ -34,7 +32,6 @@ import { cacheClearAll } from '../services/cache';
 
 interface SettingsViewProps {
   settings: AppSettings;
-  groups: FavoriteGroup[];
   catalogStatus: CatalogStatus;
   layoutInfo: { width: number; height: number; isExpanded: boolean };
   canInstallPwa: boolean;
@@ -47,10 +44,8 @@ interface SettingsViewProps {
   onApplyPwaUpdate: () => void;
   onInstallPwa: () => void;
   onUpdateSettings: (next: AppSettings) => void;
-  onDeleteGroup: (groupId: string) => void;
   onForceRefreshCatalog: () => void;
   onRestoreBackup: (data: {
-    groups: FavoriteGroup[];
     favorites: import('../types/transit').FavoriteItem[];
     settings: AppSettings;
   }) => void;
@@ -58,7 +53,6 @@ interface SettingsViewProps {
 
 export function SettingsView({
   settings,
-  groups,
   catalogStatus,
   layoutInfo,
   canInstallPwa,
@@ -71,7 +65,6 @@ export function SettingsView({
   onApplyPwaUpdate,
   onInstallPwa,
   onUpdateSettings,
-  onDeleteGroup,
   onForceRefreshCatalog,
   onRestoreBackup,
 }: SettingsViewProps) {
@@ -363,34 +356,6 @@ export function SettingsView({
             className="w-5 h-5 accent-amber-500 rounded"
           />
         </label>
-      </section>
-
-      {/* Group Management */}
-      <section className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-2.5">
-        <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-          收藏分組管理
-        </h3>
-        <div className="space-y-1.5">
-          {groups.map((g) => (
-            <div
-              key={g.id}
-              className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60"
-            >
-              <span className="text-sm font-medium text-slate-800 dark:text-slate-200">
-                {g.name}
-              </span>
-              {groups.length > 1 && (
-                <button
-                  onClick={() => onDeleteGroup(g.id)}
-                  className="p-1.5 text-slate-400 hover:text-red-500 transition"
-                  title="刪除此分組"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
       </section>
 
       {/* Backup & Sync between Z Fold 6 APK & PWA */}

@@ -12,12 +12,12 @@ import {
   MapPin,
   Navigation,
   RefreshCw,
+  Route as RouteIcon,
   Star,
 } from 'lucide-react';
 import type {
   AppSettings,
   EtaEntry,
-  FavoriteGroup,
   FavoriteItem,
   GmbVariant,
   RouteStopItem,
@@ -44,13 +44,76 @@ interface RouteDetailViewProps {
   allRoutes: UnifiedRoute[];
   initialStopId?: string;
   favorites: FavoriteItem[];
-  groups: FavoriteGroup[];
   settings: AppSettings;
   refreshTick: number;
   showBackButton: boolean;
   onBack: () => void;
   onSelectRoute: (route: UnifiedRoute) => void;
-  onToggleFavorite: (item: Omit<FavoriteItem, 'addedAt'>, groupId?: string) => void;
+  onToggleFavorite: (item: Omit<FavoriteItem, 'addedAt'>) => void;
+}
+
+/**
+ * Estimate bus ride duration (in minutes) between two stops along a route,
+ * blending official total route journeyTimeMin with segment distance + stop span.
+ */
+function estimateSegmentMinutes(
+  stops: RouteStopItem[],
+  fromIdx: number,
+  toIdx: number,
+  totalJourneyMin: number | null
+): number {
+  const startIdx = Math.min(fromIdx, toIdx);
+  const endIdx = Math.max(fromIdx, toIdx);
+  const span = endIdx - startIdx;
+  if (span <= 0) return 0;
+
+  const totalStopsSpan = Math.max(1, stops.length - 1);
+  const stopRatio = span / totalStopsSpan;
+
+  // Compute polyline distance ratio if stop GPS coords exist
+  let segDist = 0;
+  let totalDist = 0;
+  let hasAllCoords = true;
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const b = stops[i + 1];
+    if (
+      a.lat === undefined ||
+      a.lng === undefined ||
+      b.lat === undefined ||
+      b.lng === undefined
+    ) {
+      hasAllCoords = false;
+      break;
+    }
+    const d = haversineMeters(a.lat, a.lng, b.lat, b.lng);
+    totalDist += d;
+    if (i >= startIdx && i < endIdx) segDist += d;
+  }
+
+  const ratio =
+    hasAllCoords && totalDist > 100
+      ? 0.55 * (segDist / totalDist) + 0.45 * stopRatio
+      : stopRatio;
+
+  if (totalJourneyMin && totalJourneyMin > 0) {
+    return Math.max(2, Math.round(totalJourneyMin * ratio));
+  }
+
+  // Fallback when TD journeyTime is unavailable: distance (~20 km/h urban bus) + stop dwell
+  if (hasAllCoords && segDist > 0) {
+    return Math.max(2, Math.round(segDist / 330 + span * 0.7));
+  }
+  return Math.max(2, Math.round(span * 2.2));
+}
+
+function formatArrivalClock(minutesFromNow: number): string {
+  const dt = new Date(Date.now() + minutesFromNow * 60000);
+  return dt.toLocaleTimeString('zh-HK', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
 }
 
 export function RouteDetailView({
@@ -58,7 +121,6 @@ export function RouteDetailView({
   allRoutes,
   initialStopId,
   favorites,
-  groups,
   settings,
   refreshTick,
   showBackButton,
@@ -75,13 +137,15 @@ export function RouteDetailView({
   const [selectedVariantIdx, setSelectedVariantIdx] = useState(0);
   const [selectedGmbDirIdx, setSelectedGmbDirIdx] = useState(0);
 
-  // Fare & Timetable (section fares, full fare, first/last bus, service hours)
+  // Fare & Timetable
   const [fareSchedule, setFareSchedule] = useState<RouteFareSchedule | null>(null);
   const [showTimetable, setShowTimetable] = useState(false);
 
   // Nearest stop auto-detection
   const [nearestInfo, setNearestInfo] = useState<{
     seq: number;
+    index: number;
+    nameTc: string;
     distanceMeters: number;
   } | null>(null);
 
@@ -91,11 +155,9 @@ export function RouteDetailView({
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
   const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
 
-  // Group picker popover when bookmarking
-  const [pickingStop, setPickingStop] = useState<RouteStopItem | null>(null);
   const stopRefs = useRef<Map<number, HTMLDivElement>>(new Map());
 
-  // Find opposite direction for KMB/LWB/CTB
+  // Opposite direction for KMB/LWB/CTB
   const oppositeRoute = useMemo(() => {
     if (route.co === 'GMB') return null;
     const targetBound = route.bound === 'O' ? 'I' : 'O';
@@ -139,7 +201,7 @@ export function RouteDetailView({
     };
   }, [route, gmbVariants, selectedVariantIdx, selectedGmbDirIdx]);
 
-  // Load Fare & Timetable whenever route or active GMB direction changes
+  // Load Fare & Timetable immediately from local bundle
   useEffect(() => {
     let cancelled = false;
     setFareSchedule(null);
@@ -156,10 +218,40 @@ export function RouteDetailView({
     };
   }, [route, activeHeader.gmbRouteId, activeHeader.gmbRouteSeq, activeHeader.destTc]);
 
-  // Helper: auto-select & scroll to nearest stop (or initialStopId)
+  // Detect nearest stop (always runs so journey-time estimates work even when opened from Favorites!)
   const autoFocusStop = useCallback(
     async (list: RouteStopItem[]) => {
       if (list.length === 0) return;
+
+      const coords = await getSilentUserCoords();
+      let detectedNearest: {
+        seq: number;
+        index: number;
+        nameTc: string;
+        distanceMeters: number;
+      } | null = null;
+
+      if (coords) {
+        let closest: { seq: number; idx: number; nameTc: string; dist: number } | null =
+          null;
+        for (let i = 0; i < list.length; i++) {
+          const st = list[i];
+          if (st.lat === undefined || st.lng === undefined) continue;
+          const d = haversineMeters(coords.lat, coords.lng, st.lat, st.lng);
+          if (!closest || d < closest.dist) {
+            closest = { seq: st.seq, idx: i, nameTc: st.nameTc, dist: d };
+          }
+        }
+        if (closest && closest.dist <= 25000) {
+          detectedNearest = {
+            seq: closest.seq,
+            index: closest.idx,
+            nameTc: closest.nameTc,
+            distanceMeters: Math.round(closest.dist),
+          };
+          setNearestInfo(detectedNearest);
+        }
+      }
 
       if (initialStopId) {
         const target = list.find((s) => s.stopId === initialStopId);
@@ -175,37 +267,23 @@ export function RouteDetailView({
         }
       }
 
-      // Auto-locate user's GPS to expand the nearest stop along this route!
-      const coords = await getSilentUserCoords();
-      if (coords) {
-        let closest: { seq: number; dist: number } | null = null;
-        for (const st of list) {
-          if (st.lat === undefined || st.lng === undefined) continue;
-          const d = haversineMeters(coords.lat, coords.lng, st.lat, st.lng);
-          if (!closest || d < closest.dist) {
-            closest = { seq: st.seq, dist: d };
-          }
-        }
-        if (closest && closest.dist <= 25000) {
-          setNearestInfo({ seq: closest.seq, distanceMeters: Math.round(closest.dist) });
-          setExpandedSeq(closest.seq);
-          setTimeout(() => {
-            stopRefs.current.get(closest!.seq)?.scrollIntoView({
-              behavior: 'smooth',
-              block: 'center',
-            });
-          }, 180);
-          return;
-        }
+      if (detectedNearest) {
+        setExpandedSeq(detectedNearest.seq);
+        setTimeout(() => {
+          stopRefs.current.get(detectedNearest!.seq)?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'center',
+          });
+        }, 180);
+        return;
       }
 
-      // Fallback if GPS unavailable: expand first stop so live ETA is visible right away
       setExpandedSeq(list[0].seq);
     },
     [initialStopId]
   );
 
-  // 1. Load route stops (or GMB variants first)
+  // 1. Load route stops
   useEffect(() => {
     let cancelled = false;
     setLoadingStops(true);
@@ -214,7 +292,6 @@ export function RouteDetailView({
     setEtaBySeq(new Map());
     setExpandedSeq(null);
     setNearestInfo(null);
-    setPickingStop(null);
 
     if (route.co === 'GMB' && route.gmbRegion) {
       setSelectedVariantIdx(0);
@@ -273,7 +350,7 @@ export function RouteDetailView({
     };
   }, [route, autoFocusStop]);
 
-  // 2. For GMB: when variant or direction changes, load its stops
+  // 2. For GMB: load stops when variant/direction changes
   useEffect(() => {
     if (route.co !== 'GMB') return;
     const v = gmbVariants[selectedVariantIdx];
@@ -304,7 +381,7 @@ export function RouteDetailView({
     };
   }, [route.co, gmbVariants, selectedVariantIdx, selectedGmbDirIdx, autoFocusStop]);
 
-  // 3. Fetch ETAs for KMB entire route + expanded stop (Joint CTB / CTB / GMB)
+  // 3. Fetch ETAs (also fetch nearest stop ETA on CTB so arrival clock estimate works!)
   const refreshEtas = useCallback(async () => {
     if (stops.length === 0) return;
 
@@ -341,33 +418,48 @@ export function RouteDetailView({
       return;
     }
 
-    // CTB or GMB: fetch ETA for expanded stop
-    if (expandedSeq !== null) {
-      const st = stops.find((s) => s.seq === expandedSeq);
-      if (!st) return;
-      setLoadingSeq(st.seq);
+    // CTB or GMB: fetch ETA for expanded stop (and nearest stop if different)
+    const seqsToFetch = new Set<number>();
+    if (expandedSeq !== null) seqsToFetch.add(expandedSeq);
+    if (nearestInfo) seqsToFetch.add(nearestInfo.seq);
+
+    if (seqsToFetch.size > 0) {
+      if (expandedSeq !== null) setLoadingSeq(expandedSeq);
       try {
-        const list = await fetchUnifiedStopEta({
-          co: route.co,
-          route: route.route,
-          bound: route.bound,
-          serviceType: route.serviceType,
-          stopId: st.stopId,
-          stopSeq: st.seq,
-          gmbRouteId: st.gmbRouteId ?? activeHeader.gmbRouteId,
-          gmbRouteSeq: st.gmbRouteSeq ?? activeHeader.gmbRouteSeq,
-        });
-        setEtaBySeq((prev) => {
-          const next = new Map(prev);
-          next.set(st.seq, list);
-          return next;
-        });
+        await Promise.all(
+          Array.from(seqsToFetch).map(async (sq) => {
+            const st = stops.find((s) => s.seq === sq);
+            if (!st) return;
+            const list = await fetchUnifiedStopEta({
+              co: route.co,
+              route: route.route,
+              bound: route.bound,
+              serviceType: route.serviceType,
+              stopId: st.stopId,
+              stopSeq: st.seq,
+              gmbRouteId: st.gmbRouteId ?? activeHeader.gmbRouteId,
+              gmbRouteSeq: st.gmbRouteSeq ?? activeHeader.gmbRouteSeq,
+            });
+            setEtaBySeq((prev) => {
+              const next = new Map(prev);
+              next.set(st.seq, list);
+              return next;
+            });
+          })
+        );
         setLastRefreshed(new Date());
       } finally {
         setLoadingSeq(null);
       }
     }
-  }, [stops, route, expandedSeq, activeHeader.gmbRouteId, activeHeader.gmbRouteSeq]);
+  }, [
+    stops,
+    route,
+    expandedSeq,
+    nearestInfo,
+    activeHeader.gmbRouteId,
+    activeHeader.gmbRouteSeq,
+  ]);
 
   useEffect(() => {
     refreshEtas();
@@ -418,43 +510,30 @@ export function RouteDetailView({
   const isStopFavorited = (st: RouteStopItem) =>
     favorites.some((f) => f.id === makeFavId(st));
 
-  const buildFavoritePayload = (
-    st: RouteStopItem,
-    groupId: string
-  ): Omit<FavoriteItem, 'addedAt'> => ({
-    id: makeFavId(st),
-    groupId,
-    co: route.co,
-    isJoint: route.isJoint,
-    route: route.route,
-    bound: route.bound,
-    serviceType: route.serviceType,
-    stopId: st.stopId,
-    stopSeq: st.seq,
-    stopNameTc: st.nameTc,
-    stopNameEn: st.nameEn,
-    destTc: activeHeader.destTc,
-    origTc: activeHeader.origTc,
-    ctbStopId: st.ctbStopId,
-    ctbDir: st.ctbDir,
-    gmbRegion: route.gmbRegion,
-    gmbRouteId: st.gmbRouteId ?? activeHeader.gmbRouteId,
-    gmbRouteSeq: st.gmbRouteSeq ?? activeHeader.gmbRouteSeq,
-    gmbDescriptionTc: activeHeader.descTc,
-  });
-
+  // Instant 1-tap favorite toggle (no group picker!)
   const handleStarClick = (e: React.MouseEvent, st: RouteStopItem) => {
     e.stopPropagation();
-    if (isStopFavorited(st)) {
-      onToggleFavorite(buildFavoritePayload(st, groups[0]?.id || 'other'));
-      setPickingStop(null);
-      return;
-    }
-    if (groups.length <= 1) {
-      onToggleFavorite(buildFavoritePayload(st, groups[0]?.id || 'other'));
-    } else {
-      setPickingStop((prev) => (prev?.seq === st.seq ? null : st));
-    }
+    onToggleFavorite({
+      id: makeFavId(st),
+      groupId: 'default',
+      co: route.co,
+      isJoint: route.isJoint,
+      route: route.route,
+      bound: route.bound,
+      serviceType: route.serviceType,
+      stopId: st.stopId,
+      stopSeq: st.seq,
+      stopNameTc: st.nameTc,
+      stopNameEn: st.nameEn,
+      destTc: activeHeader.destTc,
+      origTc: activeHeader.origTc,
+      ctbStopId: st.ctbStopId,
+      ctbDir: st.ctbDir,
+      gmbRegion: route.gmbRegion,
+      gmbRouteId: st.gmbRouteId ?? activeHeader.gmbRouteId,
+      gmbRouteSeq: st.gmbRouteSeq ?? activeHeader.gmbRouteSeq,
+      gmbDescriptionTc: activeHeader.descTc,
+    });
   };
 
   const currentGmbVariant = gmbVariants[selectedVariantIdx];
@@ -462,6 +541,14 @@ export function RouteDetailView({
     fareSchedule?.serviceStatus === 'after_last' ||
     fareSchedule?.serviceStatus === 'before_first' ||
     fareSchedule?.serviceStatus === 'no_service_today';
+
+  // Next bus minutes at the user's nearest stop (for estimating exact arrival clock time!)
+  const nearestStopNextBusMin = useMemo(() => {
+    if (!nearestInfo) return null;
+    const list = etaBySeq.get(nearestInfo.seq) || [];
+    const first = list.find((e) => e.minutes !== null);
+    return first?.minutes ?? null;
+  }, [nearestInfo, etaBySeq]);
 
   return (
     <div className="flex flex-col h-full bg-slate-50 dark:bg-slate-950">
@@ -545,7 +632,7 @@ export function RouteDetailView({
                 ) : null}
                 {fareSchedule.journeyTimeMin && (
                   <span className="text-[11px] text-slate-400">
-                    約 {fareSchedule.journeyTimeMin} 分鐘車程
+                    全程約 {fareSchedule.journeyTimeMin} 分鐘
                   </span>
                 )}
               </div>
@@ -658,16 +745,14 @@ export function RouteDetailView({
 
         {/* Info bar */}
         <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
-          <span>
+          <span className="truncate">
             共 {stops.length} 個分站
             {nearestInfo
-              ? ` · 已自動展開最近車站（${nearestInfo.distanceMeters}m）`
-              : route.isJoint
-                ? ' · 點擊車站合併九巴＋城巴班次'
-                : ' · 點擊車站查看實時班次'}
+              ? ` · 最近車站：${nearestInfo.nameTc}（${nearestInfo.distanceMeters}m）`
+              : ' · 點擊車站查看實時班次'}
           </span>
           {lastRefreshed && (
-            <span className="inline-flex items-center gap-1 font-mono shrink-0">
+            <span className="inline-flex items-center gap-1 font-mono shrink-0 ml-2">
               <Clock className="w-3 h-3" />
               {lastRefreshed.toLocaleTimeString('zh-HK', {
                 hour: '2-digit',
@@ -704,13 +789,30 @@ export function RouteDetailView({
             const firstEta = etas.find((x) => x.minutes !== null);
             const isLoadingThis = loadingSeq === st.seq;
 
-            // Per-stop section fare from HK TD dataset (last stop is alighting only)
             const stopFare =
               idx < stops.length - 1 ? fareSchedule?.stopFares[idx] || '' : '';
             const isDiscountedSection =
               Boolean(stopFare) &&
               Boolean(fareSchedule?.fullFare) &&
               parseFloat(stopFare) < parseFloat(fareSchedule!.fullFare!);
+
+            // Estimated journey time from user's nearest stop to this tapped stop!
+            const rideEstimate =
+              isExpanded && nearestInfo
+                ? (() => {
+                    const diffStops = idx - nearestInfo.index;
+                    const estMin = estimateSegmentMinutes(
+                      stops,
+                      nearestInfo.index,
+                      idx,
+                      fareSchedule?.journeyTimeMin ?? null
+                    );
+                    return {
+                      diffStops,
+                      estMin,
+                    };
+                  })()
+                : null;
 
             return (
               <div
@@ -801,7 +903,7 @@ export function RouteDetailView({
                     </div>
                   )}
 
-                  {/* Favorite Star Button */}
+                  {/* Instant 1-Tap Favorite Star Button */}
                   <button
                     onClick={(e) => handleStarClick(e, st)}
                     className={`p-2 rounded-xl transition active:scale-90 shrink-0 ${
@@ -809,7 +911,7 @@ export function RouteDetailView({
                         ? 'text-amber-500 bg-amber-500/10'
                         : 'text-slate-400 hover:text-amber-500 hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
-                    title={fav ? '取消收藏' : '加入常用車站'}
+                    title={fav ? '取消最愛' : '一按加入最愛'}
                   >
                     <Star className={`w-4 h-4 ${fav ? 'fill-current' : ''}`} />
                   </button>
@@ -821,38 +923,68 @@ export function RouteDetailView({
                   )}
                 </div>
 
-                {/* Group Picker Strip */}
-                {pickingStop?.seq === st.seq && (
-                  <div className="px-3.5 pb-3 pt-1 border-t border-slate-100 dark:border-slate-800 flex items-center gap-1.5 flex-wrap bg-amber-500/5">
-                    <span className="text-xs text-slate-500 dark:text-slate-400 mr-1">
-                      收藏到分組：
-                    </span>
-                    {groups.map((g) => (
-                      <button
-                        key={g.id}
-                        onClick={() => {
-                          onToggleFavorite(buildFavoritePayload(st, g.id), g.id);
-                          setPickingStop(null);
-                        }}
-                        className="text-xs px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 font-bold hover:bg-amber-400 active:scale-95 transition"
-                      >
-                        {g.name}
-                      </button>
-                    ))}
-                    <button
-                      onClick={() => setPickingStop(null)}
-                      className="text-xs px-2 py-1 text-slate-400 hover:text-slate-600"
-                    >
-                      取消
-                    </button>
-                  </div>
-                )}
-
-                {/* Expanded Real-Time ETAs */}
+                {/* Expanded Panel: Nearest-Stop Ride Duration Estimate + Live ETAs */}
                 {isExpanded && (
-                  <div className="px-4 pb-3.5 pt-2 border-t border-slate-100 dark:border-slate-800/80">
+                  <div className="px-4 pb-3.5 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 space-y-2.5">
+                    {/* Estimated Ride Time from User's Nearest Stop to Selected Stop */}
+                    {rideEstimate && nearestInfo && (
+                      <div
+                        className={`px-3 py-2 rounded-xl border text-xs flex items-start gap-2 ${
+                          rideEstimate.diffStops > 0
+                            ? 'bg-blue-500/10 border-blue-500/30 text-blue-800 dark:text-blue-200'
+                            : rideEstimate.diffStops === 0
+                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-800 dark:text-emerald-200'
+                              : 'bg-slate-100 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <RouteIcon className="w-4 h-4 shrink-0 mt-0.5 text-blue-500 dark:text-blue-400" />
+                        <div className="space-y-0.5 min-w-0">
+                          {rideEstimate.diffStops > 0 ? (
+                            <>
+                              <div className="font-bold tabular-nums">
+                                由最近車站「{nearestInfo.nameTc}」至此站：預計車程約{' '}
+                                <span className="text-blue-600 dark:text-blue-300 text-sm">
+                                  {rideEstimate.estMin} 分鐘
+                                </span>
+                                （經 {rideEstimate.diffStops} 個站）
+                              </div>
+                              {nearestStopNextBusMin !== null && (
+                                <div className="text-[11px] opacity-85 tabular-nums">
+                                  搭最近車站下班車（
+                                  {nearestStopNextBusMin <= 1
+                                    ? '即將到站'
+                                    : `${nearestStopNextBusMin} 分鐘後到`}
+                                  ），預計約{' '}
+                                  <strong>
+                                    {formatArrivalClock(
+                                      nearestStopNextBusMin + rideEstimate.estMin
+                                    )}
+                                  </strong>{' '}
+                                  到達此站（總需時約{' '}
+                                  {nearestStopNextBusMin + rideEstimate.estMin} 分鐘）
+                                </div>
+                              )}
+                            </>
+                          ) : rideEstimate.diffStops === 0 ? (
+                            <div className="font-semibold">
+                              此站為目前最近你的上車站（距離 {nearestInfo.distanceMeters}
+                              m）· 點擊下方任何目的地車站可即時計算預計車程
+                            </div>
+                          ) : (
+                            <div>
+                              此站位於最近車站「{nearestInfo.nameTc}」之前{' '}
+                              {Math.abs(rideEstimate.diffStops)} 個站（約{' '}
+                              {rideEstimate.estMin} 分鐘車程）
+                              {oppositeRoute ? '，如往反方向可點右上角「往返」切換' : ''}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Real-Time ETAs at this Stop */}
                     {isLoadingThis ? (
-                      <div className="flex items-center gap-2 py-2 text-xs text-slate-400">
+                      <div className="flex items-center gap-2 py-1 text-xs text-slate-400">
                         <Loader2 className="w-4 h-4 animate-spin text-amber-500" />
                         <span>
                           {route.isJoint
@@ -861,7 +993,7 @@ export function RouteDetailView({
                         </span>
                       </div>
                     ) : etas.length === 0 ? (
-                      <div className="py-2 text-xs text-slate-400 flex items-center gap-1.5">
+                      <div className="py-1 text-xs text-slate-400 flex items-center gap-1.5">
                         <MapPin className="w-3.5 h-3.5 shrink-0" />
                         <span>
                           {isOutOfService

@@ -21,19 +21,16 @@ import { registerSW } from 'virtual:pwa-register';
 import type {
   AppSettings,
   CatalogStatus,
-  FavoriteGroup,
   FavoriteItem,
   UnifiedRoute,
 } from './types/transit';
 import { loadRouteCatalog } from './services/transitApi';
 import {
   loadFavorites,
-  loadGroups,
   loadLastSearchState,
   loadRecentSearches,
   loadSettings,
   saveFavorites,
-  saveGroups,
   saveLastSearchState,
   saveRecentSearch,
   saveSettings,
@@ -92,8 +89,6 @@ export default function App() {
   });
 
   const [favorites, setFavorites] = useState<FavoriteItem[]>(loadFavorites);
-  const [groups, setGroups] = useState<FavoriteGroup[]>(loadGroups);
-  const [activeGroupId, setActiveGroupId] = useState<string>('ALL');
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
   const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
   const initialSearch = loadLastSearchState();
@@ -463,11 +458,8 @@ export default function App() {
     handleSelectRoute(routeObj, fav.stopId);
   };
 
-  // Favorites CRUD
-  const handleToggleFavorite = (
-    payload: Omit<FavoriteItem, 'addedAt'>,
-    groupId?: string
-  ) => {
+  // Instant 1-tap Favorites CRUD
+  const handleToggleFavorite = (payload: Omit<FavoriteItem, 'addedAt'>) => {
     setFavorites((prev) => {
       const exists = prev.some((f) => f.id === payload.id);
       const next = exists
@@ -475,7 +467,7 @@ export default function App() {
         : [
             {
               ...payload,
-              groupId: groupId || payload.groupId || groups[0]?.id || 'other',
+              groupId: 'default',
               addedAt: Date.now(),
             },
             ...prev,
@@ -506,45 +498,6 @@ export default function App() {
       [copy[idx], copy[target]] = [copy[target], copy[idx]];
       saveFavorites(copy);
       return copy;
-    });
-  };
-
-  const handleChangeFavoriteGroup = (id: string, groupId: string) => {
-    setFavorites((prev) => {
-      const next = prev.map((f) => (f.id === id ? { ...f, groupId } : f));
-      saveFavorites(next);
-      return next;
-    });
-  };
-
-  const handleAddGroup = (name: string) => {
-    const newGroup: FavoriteGroup = {
-      id: `grp_${Date.now()}`,
-      name,
-    };
-    setGroups((prev) => {
-      const next = [...prev, newGroup];
-      saveGroups(next);
-      return next;
-    });
-    setActiveGroupId(newGroup.id);
-  };
-
-  const handleDeleteGroup = (groupId: string) => {
-    setGroups((prev) => {
-      const next = prev.filter((g) => g.id !== groupId);
-      if (next.length === 0) return prev;
-      saveGroups(next);
-      const fallbackId = next[0].id;
-      setFavorites((favs) => {
-        const updated = favs.map((f) =>
-          f.groupId === groupId ? { ...f, groupId: fallbackId } : f
-        );
-        saveFavorites(updated);
-        return updated;
-      });
-      if (activeGroupId === groupId) setActiveGroupId('ALL');
-      return next;
     });
   };
 
@@ -587,17 +540,12 @@ export default function App() {
         return (
           <FavoritesView
             favorites={favorites}
-            groups={groups}
-            activeGroupId={activeGroupId}
             settings={settings}
             refreshTick={refreshTick}
             isWideGrid={layout.isExpanded && !showSplitDetail}
-            onSelectGroup={setActiveGroupId}
-            onAddGroup={handleAddGroup}
             onOpenFavorite={handleOpenFavorite}
             onRemoveFavorite={handleRemoveFavorite}
             onMoveFavorite={handleMoveFavorite}
-            onChangeFavoriteGroup={handleChangeFavoriteGroup}
             onGoSearch={handleGoSearch}
           />
         );
@@ -638,7 +586,6 @@ export default function App() {
         return (
           <SettingsView
             settings={settings}
-            groups={groups}
             catalogStatus={catalogStatus}
             layoutInfo={layout}
             canInstallPwa={Boolean(deferredPrompt)}
@@ -654,10 +601,8 @@ export default function App() {
             onApplyPwaUpdate={handleApplyPwaUpdate}
             onInstallPwa={handleInstallPwa}
             onUpdateSettings={handleUpdateSettings}
-            onDeleteGroup={handleDeleteGroup}
             onForceRefreshCatalog={() => fetchCatalog(true)}
             onRestoreBackup={(data) => {
-              setGroups(data.groups);
               setFavorites(data.favorites);
               setSettings(data.settings);
             }}
@@ -883,7 +828,6 @@ export default function App() {
                       allRoutes={routes}
                       initialStopId={selectedStopId}
                       favorites={favorites}
-                      groups={groups}
                       settings={settings}
                       refreshTick={refreshTick}
                       showBackButton={false}
@@ -923,7 +867,6 @@ export default function App() {
                     allRoutes={routes}
                     initialStopId={selectedStopId}
                     favorites={favorites}
-                    groups={groups}
                     settings={settings}
                     refreshTick={refreshTick}
                     showBackButton={true}
