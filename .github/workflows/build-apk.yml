@@ -62,12 +62,13 @@ jobs:
         run: |
           mkdir -p release-assets
           cp android/app/build/outputs/apk/debug/app-debug.apk "release-assets/hk-bus-eta-v${{ steps.version.outputs.version }}.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "release-assets/hk-bus-eta-latest.apk"
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: hk-bus-eta-v${{ steps.version.outputs.version }}-apk
-          path: release-assets/*.apk
+          path: release-assets/hk-bus-eta-v*.apk
 
       - name: Create or update GitHub Release (for In-App Auto-Update)
         env:
@@ -75,11 +76,12 @@ jobs:
         run: |
           TAG="${{ steps.version.outputs.tag }}"
           APK_FILE="release-assets/hk-bus-eta-v${{ steps.version.outputs.version }}.apk"
-          NOTES="自動建置版本 ${TAG}（支援 Samsung Galaxy Z Fold 6 摺疊屏雙欄介面、九巴／龍運／城巴／聯營合併／專線小巴、點到點搜尋及 Google Maps 連動、App 內自動更新）。"
+          APK_LATEST="release-assets/hk-bus-eta-latest.apk"
+          NOTES="自動建置版本 ${TAG}（支援 Galaxy Z Fold 6 摺疊屏、返回鍵修正、分段收費及首尾班車更表、附近自動定位與點到點路線顯示、Google Maps 中文搜尋連動、首次使用教學及 App 內自動更新）。"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK_FILE" --clobber
+            gh release upload "$TAG" "$APK_FILE" "$APK_LATEST" --clobber
           else
-            gh release create "$TAG" "$APK_FILE" \
+            gh release create "$TAG" "$APK_FILE" "$APK_LATEST" \
               --title "巴士到站 ${TAG} (Z Fold 6 APK)" \
               --notes "$NOTES"
           fi

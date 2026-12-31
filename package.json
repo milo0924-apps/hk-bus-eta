@@ -1,6 +1,6 @@
 {
   "name": "hk-bus-eta",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "",
   "main": "index.js",
   "scripts": {
@@ -15,6 +15,7 @@
   "license": "ISC",
   "type": "module",
   "dependencies": {
+    "@capacitor/app": "^9.0.3",
     "@capacitor/core": "^9.2.1",
     "@capacitor/geolocation": "^9.0.1",
     "@capacitor/haptics": "^9.0.0",

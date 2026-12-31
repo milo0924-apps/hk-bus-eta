@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  BookOpen,
   Check,
   Copy,
   Database,
@@ -23,7 +24,11 @@ import type {
   ThemeMode,
 } from '../types/transit';
 import type { ReleaseUpdateInfo } from '../services/updater';
-import { APP_VERSION, GITHUB_REPO_URL } from '../version';
+import {
+  APP_VERSION,
+  GITHUB_REPO_URL,
+  LATEST_APK_DIRECT_URL,
+} from '../version';
 import { exportUserBackup, importUserBackup } from '../services/storage';
 import { cacheClearAll } from '../services/cache';
 
@@ -36,6 +41,7 @@ interface SettingsViewProps {
   updateInfo: ReleaseUpdateInfo | null;
   checkingUpdate: boolean;
   pwaUpdateReady: boolean;
+  onOpenGuide: () => void;
   onCheckUpdate: () => void;
   onApplyPwaUpdate: () => void;
   onInstallPwa: () => void;
@@ -58,6 +64,7 @@ export function SettingsView({
   updateInfo,
   checkingUpdate,
   pwaUpdateReady,
+  onOpenGuide,
   onCheckUpdate,
   onApplyPwaUpdate,
   onInstallPwa,
@@ -106,9 +113,9 @@ export function SettingsView({
             <ShieldCheck className="w-5 h-5 text-emerald-400" />
           </div>
           <div>
-            <div className="font-bold text-base">香港巴士小巴到站 · 無廣告個人版</div>
+            <div className="font-bold text-base">香港巴士小巴到站</div>
             <div className="text-xs text-slate-300 mt-0.5">
-              直連香港政府開放數據（九巴／龍運／城巴／專線小巴）· 0 廣告 · 0 追蹤
+              直連香港政府開放數據（九巴／龍運／城巴／專線小巴）
             </div>
           </div>
         </div>
@@ -120,6 +127,38 @@ export function SettingsView({
           </span>
         </div>
       </div>
+
+      {/* User Guide & Install Tutorial Button */}
+      <section className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BookOpen className="w-4 h-4 text-amber-500" />
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                使用說明與安裝教學
+              </h3>
+              <div className="text-[11px] text-slate-400">
+                iPhone 加入主畫面步驟、Android 直接下載 APK 及功能教學
+              </div>
+            </div>
+          </div>
+          <button
+            onClick={onOpenGuide}
+            className="text-xs font-bold px-3 py-1.5 rounded-xl bg-amber-500 text-slate-950 hover:bg-amber-400 transition shrink-0"
+          >
+            查看教學
+          </button>
+        </div>
+        <a
+          href={updateInfo?.apkDownloadUrl || LATEST_APK_DIRECT_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="w-full py-2 px-3 rounded-xl bg-emerald-600/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 hover:bg-emerald-600/25 transition"
+        >
+          <Download className="w-3.5 h-3.5" />
+          直接下載最新 Android APK 安裝檔
+        </a>
+      </section>
 
       {/* App Version & Auto-Update Section */}
       <section className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-3">

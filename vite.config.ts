@@ -11,7 +11,7 @@ export default defineConfig({
       registerType: 'autoUpdate',
       includeAssets: ['icon.svg', 'icon-192.png', 'icon-512.png'],
       manifest: {
-        name: '香港巴士小巴到站 · 無廣告版',
+        name: '香港巴士小巴到站',
         short_name: '巴士到站',
         description: '九巴、龍運、城巴、專線小巴即時到站時間，支援聯營合併、摺疊屏雙欄介面、零廣告。',
         theme_color: '#090d16',

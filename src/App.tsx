@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  BookOpen,
   Bus,
   Download,
   MapPin,
@@ -13,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
+import { App as CapApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { Haptics, ImpactStyle } from '@capacitor/haptics';
 import { registerSW } from 'virtual:pwa-register';
@@ -35,6 +37,7 @@ import {
   saveSettings,
 } from './services/storage';
 import { checkForAppUpdate, type ReleaseUpdateInfo } from './services/updater';
+import { ensureFareDatasetLoaded } from './services/fareTimetable';
 import { useFoldableLayout } from './hooks/useFoldableLayout';
 import { FavoritesView } from './components/FavoritesView';
 import { SearchView } from './components/SearchView';
@@ -42,8 +45,11 @@ import { PlannerView } from './components/PlannerView';
 import { NearbyView } from './components/NearbyView';
 import { SettingsView } from './components/SettingsView';
 import { RouteDetailView } from './components/RouteDetailView';
+import { GuideModal } from './components/GuideModal';
 
 type TabId = 'favorites' | 'search' | 'planner' | 'nearby' | 'settings';
+
+const GUIDE_SEEN_KEY = 'hkbus_guide_seen_v1';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -91,15 +97,23 @@ export default function App() {
   // Shared text from Google Maps (Android Share Intent or PWA Share Target)
   const [sharedText, setSharedText] = useState('');
 
-  // Currently inspected route (fullscreen on Cover Screen, or right pane on Unfolded Z Fold 6)
+  // Currently inspected route
   const [selectedRoute, setSelectedRoute] = useState<UnifiedRoute | null>(null);
   const [selectedStopId, setSelectedStopId] = useState<string | undefined>(undefined);
+
+  // Onboarding / User Guide modal (auto-shown on first web visit)
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [isFirstVisitGuide, setIsFirstVisitGuide] = useState(false);
+
+  // Double-back exit toast for Android
+  const [exitToast, setExitToast] = useState(false);
+  const lastBackPressRef = useRef<number>(0);
 
   // Auto-refresh countdown state
   const [refreshTick, setRefreshTick] = useState(0);
   const [countdown, setCountdown] = useState(settings.refreshIntervalSec);
 
-  // In-App Auto-Update state (GitHub Release APK + PWA Service Worker)
+  // In-App Auto-Update state
   const [updateInfo, setUpdateInfo] = useState<ReleaseUpdateInfo | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [dismissedUpdateBanner, setDismissedUpdateBanner] = useState(false);
@@ -110,7 +124,101 @@ export default function App() {
   const [deferredPrompt, setDeferredPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);
 
-  // 1. Register PWA Service Worker auto-update
+  // Refs for fresh state inside Capacitor native backButton listener
+  const navStateRef = useRef({
+    guideOpen,
+    selectedRoute,
+    tab,
+  });
+  useEffect(() => {
+    navStateRef.current = { guideOpen, selectedRoute, tab };
+  }, [guideOpen, selectedRoute, tab]);
+
+  // 0. Show first-visit Guide modal automatically on Web/PWA (not inside installed APK)
+  useEffect(() => {
+    if (Capacitor.isNativePlatform()) return;
+    const isStandalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+    try {
+      const seen = localStorage.getItem(GUIDE_SEEN_KEY);
+      if (!seen && !isStandalone) {
+        setIsFirstVisitGuide(true);
+        setGuideOpen(true);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleCloseGuide = useCallback(() => {
+    setGuideOpen(false);
+    setIsFirstVisitGuide(false);
+    try {
+      localStorage.setItem(GUIDE_SEEN_KEY, '1');
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  // 1. Android Hardware / Gesture Back Button handling (never quits directly from inner pages!)
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let removeListener: (() => Promise<void>) | null = null;
+
+    CapApp.addListener('backButton', () => {
+      const { guideOpen: gOpen, selectedRoute: sRoute, tab: curTab } = navStateRef.current;
+
+      if (gOpen) {
+        handleCloseGuide();
+        return;
+      }
+
+      if (sRoute !== null) {
+        setSelectedRoute(null);
+        setSelectedStopId(undefined);
+        return;
+      }
+
+      if (curTab !== 'favorites') {
+        setTab('favorites');
+        return;
+      }
+
+      // Already on root Favorites tab: require double-back within 2s to exit
+      const now = Date.now();
+      if (now - lastBackPressRef.current < 2000) {
+        CapApp.exitApp();
+      } else {
+        lastBackPressRef.current = now;
+        setExitToast(true);
+        setTimeout(() => setExitToast(false), 2000);
+      }
+    }).then((handle) => {
+      removeListener = () => handle.remove();
+    });
+
+    return () => {
+      removeListener?.();
+    };
+  }, [handleCloseGuide]);
+
+  // 1b. Web / PWA browser back button support when viewing route detail
+  useEffect(() => {
+    if (Capacitor.isNativePlatform()) return;
+    const onPopState = () => {
+      if (navStateRef.current.guideOpen) {
+        handleCloseGuide();
+      } else if (navStateRef.current.selectedRoute !== null) {
+        setSelectedRoute(null);
+        setSelectedStopId(undefined);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [handleCloseGuide]);
+
+  // 2. Register PWA Service Worker auto-update
   useEffect(() => {
     if (Capacitor.isNativePlatform()) return;
     try {
@@ -122,11 +230,11 @@ export default function App() {
       });
       updateSwRef.current = updateSW;
     } catch {
-      // Ignore in dev or unsupported contexts
+      // Ignore
     }
   }, []);
 
-  // 2. Auto-check GitHub Releases for newer APK on startup
+  // 3. Auto-check GitHub Releases for newer APK on startup & preload fare/timetable index in background
   const handleCheckUpdate = useCallback(async () => {
     setCheckingUpdate(true);
     try {
@@ -143,11 +251,13 @@ export default function App() {
   useEffect(() => {
     const timer = setTimeout(() => {
       handleCheckUpdate();
-    }, 2500);
+      // Warm up HK fare & timetable dataset in background so route fares appear immediately
+      ensureFareDatasetLoaded().catch(() => {});
+    }, 2000);
     return () => clearTimeout(timer);
   }, [handleCheckUpdate]);
 
-  // 3. Receive shared route text from Google Maps (Android Intent OR PWA Share Target URL)
+  // 4. Receive shared route text from Google Maps
   useEffect(() => {
     const consumeShare = (text: string) => {
       const clean = text.trim();
@@ -157,7 +267,6 @@ export default function App() {
       if (!layout.isExpanded) setSelectedRoute(null);
     };
 
-    // Check URL query params (PWA Share Target)
     const params = new URLSearchParams(window.location.search);
     const urlShared = [
       params.get('share_title'),
@@ -171,13 +280,11 @@ export default function App() {
       window.history.replaceState({}, '', window.location.pathname);
     }
 
-    // Check Android initial share text
     if (window.__HKBUS_SHARED_TEXT__) {
       consumeShare(window.__HKBUS_SHARED_TEXT__);
       window.__HKBUS_SHARED_TEXT__ = undefined;
     }
 
-    // Listen for live Android onNewIntent shares
     const onShared = (e: Event) => {
       const detail = (e as CustomEvent<string>).detail;
       if (detail) consumeShare(detail);
@@ -269,11 +376,19 @@ export default function App() {
     }
   };
 
-  // Route selection
+  // Route selection (pushes browser history entry on mobile web so swipe-back works!)
   const handleSelectRoute = (route: UnifiedRoute, stopId?: string) => {
+    if (!Capacitor.isNativePlatform() && !selectedRoute) {
+      window.history.pushState({ routeId: route.id }, '');
+    }
     setSelectedRoute(route);
     setSelectedStopId(stopId);
     setRecentSearches(saveRecentSearch(route.route));
+  };
+
+  const handleCloseRoute = () => {
+    setSelectedRoute(null);
+    setSelectedStopId(undefined);
   };
 
   const handleOpenFavorite = (fav: FavoriteItem) => {
@@ -422,7 +537,6 @@ export default function App() {
     handleUpdateSettings({ ...settings, theme: isDarkNow ? 'light' : 'dark' });
   };
 
-  // Show dual-pane on unfolded Z Fold 6 / Tablet / Desktop when not in Settings
   const showDualPane = layout.isExpanded && tab !== 'settings';
   const showSplitDetail = showDualPane && selectedRoute !== null;
   const showMobileDetail = !layout.isExpanded && selectedRoute !== null;
@@ -491,6 +605,10 @@ export default function App() {
             updateInfo={updateInfo}
             checkingUpdate={checkingUpdate}
             pwaUpdateReady={pwaUpdateReady}
+            onOpenGuide={() => {
+              setIsFirstVisitGuide(false);
+              setGuideOpen(true);
+            }}
             onCheckUpdate={handleCheckUpdate}
             onApplyPwaUpdate={handleApplyPwaUpdate}
             onInstallPwa={handleInstallPwa}
@@ -523,14 +641,12 @@ export default function App() {
       {layout.isExpanded && (
         <aside className="w-[76px] shrink-0 flex flex-col items-center justify-between py-4 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 safe-top safe-bottom">
           <div className="flex flex-col items-center gap-3 w-full">
-            {/* App Logo Mark */}
             <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-red-600 via-amber-500 to-emerald-600 p-[2px] shadow-md">
               <div className="w-full h-full rounded-[14px] bg-slate-950 flex items-center justify-center">
                 <Bus className="w-5 h-5 text-amber-400" />
               </div>
             </div>
 
-            {/* Rail Navigation Tabs */}
             <nav className="flex flex-col items-center gap-1 w-full px-2">
               {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
                 const active = tab === id;
@@ -552,8 +668,17 @@ export default function App() {
             </nav>
           </div>
 
-          {/* Rail Bottom Quick Controls */}
           <div className="flex flex-col items-center gap-2">
+            <button
+              onClick={() => {
+                setIsFirstVisitGuide(false);
+                setGuideOpen(true);
+              }}
+              className="w-11 h-11 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center hover:text-amber-500 transition"
+              title="使用說明與下載 APK"
+            >
+              <BookOpen className="w-4 h-4" />
+            </button>
             <button
               onClick={triggerManualRefresh}
               className="w-11 h-11 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:text-amber-500 flex flex-col items-center justify-center active:scale-95 transition"
@@ -598,14 +723,22 @@ export default function App() {
                 <h1 className="font-extrabold text-base tracking-tight truncate">
                   {tabTitles[tab]}
                 </h1>
-                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/25 shrink-0">
-                  無廣告
-                </span>
               </div>
 
               <div className="flex items-center gap-1.5">
                 {!layout.isExpanded && (
                   <>
+                    <button
+                      onClick={() => {
+                        setIsFirstVisitGuide(false);
+                        setGuideOpen(true);
+                      }}
+                      className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                      aria-label="使用說明"
+                      title="使用說明與安裝教學"
+                    >
+                      <BookOpen className="w-4 h-4" />
+                    </button>
                     <button
                       onClick={triggerManualRefresh}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 active:scale-95 transition tabular-nums"
@@ -633,7 +766,7 @@ export default function App() {
                 )}
                 {showSplitDetail && (
                   <button
-                    onClick={() => setSelectedRoute(null)}
+                    onClick={handleCloseRoute}
                     className="text-xs px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-amber-500 font-semibold transition"
                   >
                     收起右側路線
@@ -683,7 +816,7 @@ export default function App() {
           </header>
         )}
 
-        {/* Body: Mobile Single-Pane OR Z Fold 6 Dual-Pane Master-Detail */}
+        {/* Body */}
         <main className="flex-1 flex min-h-0 overflow-hidden">
           {showMobileDetail ? (
             <div className="w-full h-full safe-top">
@@ -696,14 +829,13 @@ export default function App() {
                 settings={settings}
                 refreshTick={refreshTick}
                 showBackButton={true}
-                onBack={() => setSelectedRoute(null)}
+                onBack={handleCloseRoute}
                 onSelectRoute={(r) => handleSelectRoute(r)}
                 onToggleFavorite={handleToggleFavorite}
               />
             </div>
           ) : showDualPane ? (
             <>
-              {/* Master Left Pane */}
               <div
                 className={`h-full min-h-0 ${
                   showSplitDetail ||
@@ -717,7 +849,6 @@ export default function App() {
                 {renderMainTabContent()}
               </div>
 
-              {/* Detail Right Pane */}
               {(showSplitDetail ||
                 tab === 'search' ||
                 tab === 'planner' ||
@@ -733,7 +864,7 @@ export default function App() {
                       settings={settings}
                       refreshTick={refreshTick}
                       showBackButton={false}
-                      onBack={() => setSelectedRoute(null)}
+                      onBack={handleCloseRoute}
                       onSelectRoute={(r) => handleSelectRoute(r)}
                       onToggleFavorite={handleToggleFavorite}
                     />
@@ -746,7 +877,7 @@ export default function App() {
                         摺疊屏雙欄預覽模式
                       </div>
                       <p className="text-xs text-slate-400 mt-1.5 max-w-xs leading-relaxed">
-                        喺左側搜尋路線、使用點到點規劃或 Google Maps 推薦工具欄，點擊任何巴士／小巴即刻喺右側展開沿途車站同實時到站時間！
+                        喺左側搜尋路線、附近車站或點到點規劃，點擊任何巴士／小巴即刻喺右側展開分段收費、首尾班車更表及實時到站時間！
                       </p>
                     </div>
                   )}
@@ -758,9 +889,7 @@ export default function App() {
           )}
         </main>
 
-        {/* ======================================================
-            BOTTOM TAB BAR (Z Fold 6 Cover Screen / Compact Mobile)
-           ====================================================== */}
+        {/* Bottom Tab Bar (Cover Screen / Compact Mobile) */}
         {!layout.isExpanded && !showMobileDetail && (
           <nav className="shrink-0 safe-bottom bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800">
             <div className="grid grid-cols-5 h-15">
@@ -785,6 +914,23 @@ export default function App() {
           </nav>
         )}
       </div>
+
+      {/* Onboarding & Usage Guide Modal */}
+      <GuideModal
+        open={guideOpen}
+        isFirstVisit={isFirstVisitGuide}
+        latestApkUrl={updateInfo?.apkDownloadUrl}
+        canInstallPwa={Boolean(deferredPrompt)}
+        onInstallPwa={handleInstallPwa}
+        onClose={handleCloseGuide}
+      />
+
+      {/* Android Double-Back Exit Toast */}
+      {exitToast && (
+        <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-slate-900/95 dark:bg-slate-100 text-white dark:text-slate-950 text-xs font-bold shadow-xl">
+          再按一次返回鍵退出程式
+        </div>
+      )}
     </div>
   );
 }
