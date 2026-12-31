@@ -38,6 +38,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Refresh bundled HK fares & timetables
+        run: node scripts/update-fares.mjs || true
+
       - name: Build PWA web bundle
         run: npm run build
 

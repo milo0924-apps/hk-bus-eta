@@ -1,4 +1,5 @@
 import { cacheGet, cacheSet } from './cache';
+import { getTrueJointRoutesSet } from './fareTimetable';
 import type {
   BoundDir,
   BusCompany,
@@ -179,6 +180,7 @@ let ctbRouteNumbers = new Set<string>();
 let kmbRoutesCache: UnifiedRoute[] = [];
 let ctbRoutesCache: UnifiedRoute[] = [];
 let gmbRoutesCache: UnifiedRoute[] = [];
+let officialJointSet = new Set<string>();
 
 async function ensureCtbStopCacheLoaded() {
   if (ctbStopCache.size > 0) return;
@@ -345,7 +347,17 @@ export async function loadRouteCatalog(
     }
   })();
 
-  await Promise.all([kmbPromise, ctbPromise, gmbPromise]);
+  // Preload official true joint KMB+CTB route set from bundled /hk-fares.json
+  const jointPromise = getTrueJointRoutesSet()
+    .then((set) => {
+      if (set.size > 0) {
+        officialJointSet = set;
+        emit();
+      }
+    })
+    .catch(() => {});
+
+  await Promise.all([jointPromise, kmbPromise, ctbPromise, gmbPromise]);
   return {
     routes: mergeCatalogRoutes(kmbRoutesCache, ctbRoutesCache, gmbRoutesCache),
     status,
@@ -358,17 +370,46 @@ function mergeCatalogRoutes(
   gmb: UnifiedRoute[]
 ): UnifiedRoute[] {
   const jointSet = new Set<string>();
-  for (const r of kmbRouteNumbers) {
-    if (ctbRouteNumbers.has(r)) jointSet.add(r);
+
+  if (officialJointSet.size > 0) {
+    // Use exact official HK Transport Department joint-operated route set (e.g. 101, 104, 118, 680, 905, 968)
+    for (const r of kmbRouteNumbers) {
+      if (ctbRouteNumbers.has(r) && officialJointSet.has(r.toUpperCase())) {
+        jointSet.add(r);
+      }
+    }
+  } else {
+    // Fallback heuristic if bundled dataset hasn't loaded yet: match only when origin/dest share characters
+    const ctbByRoute = new Map<string, UnifiedRoute[]>();
+    for (const cr of ctb) {
+      const list = ctbByRoute.get(cr.route) || [];
+      list.push(cr);
+      ctbByRoute.set(cr.route, list);
+    }
+    for (const kr of kmb) {
+      const matches = ctbByRoute.get(kr.route);
+      if (!matches) continue;
+      const kOrig = normalizeStopName(kr.origTc);
+      const kDest = normalizeStopName(kr.destTc);
+      const sameEndpoints = matches.some((cr) => {
+        const cOrig = normalizeStopName(cr.origTc);
+        const cDest = normalizeStopName(cr.destTc);
+        const match1 =
+          (kOrig.slice(0, 2) && (cOrig.includes(kOrig.slice(0, 2)) || cDest.includes(kOrig.slice(0, 2)))) &&
+          (kDest.slice(0, 2) && (cOrig.includes(kDest.slice(0, 2)) || cDest.includes(kDest.slice(0, 2))));
+        return Boolean(match1);
+      });
+      if (sameEndpoints) jointSet.add(kr.route);
+    }
   }
 
-  // Tag KMB routes that are joint-operated with CTB
-  const taggedKmb = kmb.map((r) =>
-    jointSet.has(r.route) ? { ...r, isJoint: true } : r
-  );
+  // Tag ONLY truly joint-operated KMB routes
+  const taggedKmb = kmb.map((r) => ({
+    ...r,
+    isJoint: jointSet.has(r.route),
+  }));
 
-  // For CTB: keep non-joint routes directly, and ALSO keep joint routes tagged
-  // (in search we can group or keep KMB primary for joint routes to avoid duplicate clutter)
+  // Keep ALL non-joint Citybus routes (including CTB Route 1 Central-Happy Valley!)
   const taggedCtb = ctb
     .filter((r) => !jointSet.has(r.route))
     .map((r) => ({ ...r, isJoint: false }));

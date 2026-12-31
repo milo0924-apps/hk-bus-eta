@@ -1,27 +1,43 @@
-import { cacheGet, cacheSet } from './cache';
 import type { UnifiedRoute } from '../types/transit';
 
-const FARE_LIST_URL = 'https://hkbus.github.io/hk-bus-crawling/routeFareList.min.json';
-const CACHE_KEY = 'hk_route_fare_slim_v1';
-const TTL_24H = 24 * 60 * 60 * 1000;
+const LOCAL_FARES_URL = '/hk-fares.json';
+const FALLBACK_REMOTE_URL =
+  'https://hkbus.github.io/hk-bus-crawling/routeFareList.min.json';
+
+/**
+ * Compact tuple format stored in /hk-fares.json:
+ * [route, co[], boundMap, serviceType, gtfsId, destZh, fares, faresHoliday, freq, jt]
+ */
+type CompactRouteTuple = [
+  string,
+  string[],
+  Record<string, string>,
+  string,
+  string,
+  string,
+  string[] | null,
+  string[] | null,
+  Record<string, Record<string, [string, string] | null>> | null,
+  string | null,
+];
 
 interface SlimRouteRecord {
-  r: string; // route number
-  co: string[]; // ['kmb'], ['kmb','ctb'], ['ctb'], ['gmb']
-  b: Record<string, string>; // bound per company
-  st: string; // serviceType
-  gtfsId?: string;
-  origZh: string;
+  r: string;
+  co: string[];
+  b: Record<string, string>;
+  st: string;
+  gtfsId: string;
   destZh: string;
-  fares?: string[] | null;
-  faresHoliday?: string[] | null;
-  freq?: Record<string, Record<string, [string, string] | null>> | null;
-  jt?: string | null;
+  fares: string[] | null;
+  faresHoliday: string[] | null;
+  freq: Record<string, Record<string, [string, string] | null>> | null;
+  jt: string | null;
 }
 
 interface SlimFareDataset {
   holidays: string[];
   serviceDayMap: Record<string, string[]>;
+  jointRoutes: Set<string>;
   routes: SlimRouteRecord[];
 }
 
@@ -73,23 +89,53 @@ function buildIndex(ds: SlimFareDataset): Map<string, SlimRouteRecord[]> {
   return map;
 }
 
+function parseBundledCompact(raw: {
+  h?: string[];
+  d?: Record<string, string[]>;
+  j?: string[];
+  r?: CompactRouteTuple[];
+}): SlimFareDataset {
+  const routes: SlimRouteRecord[] = (raw.r || []).map((t) => ({
+    r: t[0],
+    co: t[1],
+    b: t[2],
+    st: t[3],
+    gtfsId: t[4],
+    destZh: t[5],
+    fares: t[6],
+    faresHoliday: t[7],
+    freq: t[8],
+    jt: t[9],
+  }));
+  return {
+    holidays: raw.h || [],
+    serviceDayMap: raw.d || {},
+    jointRoutes: new Set((raw.j || []).map((x) => x.toUpperCase())),
+    routes,
+  };
+}
+
 export async function ensureFareDatasetLoaded(): Promise<SlimFareDataset | null> {
   if (datasetPromise) return datasetPromise;
 
   datasetPromise = (async () => {
+    // 1. Primary: Instant bundled local asset (/hk-fares.json inside APK & Vercel CDN)
     try {
-      const cached = await cacheGet<SlimFareDataset>(CACHE_KEY);
-      if (cached?.value) {
-        routeIndex = buildIndex(cached.value);
-        return cached.value;
+      const res = await fetch(LOCAL_FARES_URL);
+      if (res.ok) {
+        const raw = await res.json();
+        const ds = parseBundledCompact(raw);
+        routeIndex = buildIndex(ds);
+        return ds;
       }
+    } catch {
+      // Fall through to remote fallback (e.g., Node SSR test context)
+    }
 
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 25000);
-      const res = await fetch(FARE_LIST_URL, { signal: ctrl.signal });
-      clearTimeout(timer);
+    // 2. Fallback: Remote HK open data
+    try {
+      const res = await fetch(FALLBACK_REMOTE_URL);
       if (!res.ok) return null;
-
       const raw = (await res.json()) as {
         holidays?: string[];
         serviceDayMap?: Record<string, string[]>;
@@ -101,7 +147,6 @@ export async function ensureFareDatasetLoaded(): Promise<SlimFareDataset | null>
             bound?: Record<string, string>;
             serviceType?: string;
             gtfsId?: string;
-            orig?: { zh?: string };
             dest?: { zh?: string };
             fares?: string[] | null;
             faresHoliday?: string[] | null;
@@ -110,29 +155,25 @@ export async function ensureFareDatasetLoaded(): Promise<SlimFareDataset | null>
           }
         >;
       };
-
       const routes: SlimRouteRecord[] = [];
+      const jointRoutes = new Set<string>();
       for (const [k, v] of Object.entries(raw.routeList || {})) {
+        const cos = v.co || [];
+        if (!cos.some((c) => c === 'kmb' || c === 'lwb' || c === 'ctb' || c === 'gmb')) {
+          continue;
+        }
         const parts = k.split('+');
         const routeNum = v.route || parts[0] || '';
-        const serviceType = v.serviceType || parts[1] || '1';
         if (!routeNum) continue;
-        // Only retain KMB, CTB, GMB entries to keep cache lean
-        const cos = v.co || [];
-        if (
-          !cos.some(
-            (c) => c === 'kmb' || c === 'lwb' || c === 'ctb' || c === 'gmb'
-          )
-        ) {
-          continue;
+        if (cos.includes('kmb') && cos.includes('ctb')) {
+          jointRoutes.add(routeNum.toUpperCase());
         }
         routes.push({
           r: routeNum,
           co: cos,
           b: v.bound || {},
-          st: String(serviceType),
-          gtfsId: v.gtfsId,
-          origZh: v.orig?.zh || '',
+          st: String(v.serviceType || parts[1] || '1'),
+          gtfsId: v.gtfsId || '',
           destZh: v.dest?.zh || '',
           fares: v.fares || null,
           faresHoliday: v.faresHoliday || null,
@@ -140,15 +181,14 @@ export async function ensureFareDatasetLoaded(): Promise<SlimFareDataset | null>
           jt: v.jt || null,
         });
       }
-
-      const slim: SlimFareDataset = {
+      const ds: SlimFareDataset = {
         holidays: raw.holidays || [],
         serviceDayMap: raw.serviceDayMap || {},
+        jointRoutes,
         routes,
       };
-      routeIndex = buildIndex(slim);
-      await cacheSet(CACHE_KEY, slim, TTL_24H);
-      return slim;
+      routeIndex = buildIndex(ds);
+      return ds;
     } catch {
       datasetPromise = null;
       return null;
@@ -158,12 +198,16 @@ export async function ensureFareDatasetLoaded(): Promise<SlimFareDataset | null>
   return datasetPromise;
 }
 
+export async function getTrueJointRoutesSet(): Promise<Set<string>> {
+  const ds = await ensureFareDatasetLoaded();
+  return ds?.jointRoutes ?? new Set<string>();
+}
+
 function getHongKongNow(): {
-  dayIdx: number; // 0=Sun..6=Sat
+  dayIdx: number;
   yyyymmdd: string;
   minutesSinceMidnight: number;
 } {
-  // Always compute in Asia/Hong_Kong (UTC+8)
   const now = new Date();
   const hkMs = now.getTime() + (now.getTimezoneOffset() + 480) * 60000;
   const hk = new Date(hkMs);
@@ -230,7 +274,8 @@ function matchSlimRecord(
     const byGtfs = gmbRouteId
       ? candidates.filter((c) => c.gtfsId === String(gmbRouteId))
       : [];
-    const pool = byGtfs.length > 0 ? byGtfs : candidates.filter((c) => c.co.includes('gmb'));
+    const pool =
+      byGtfs.length > 0 ? byGtfs : candidates.filter((c) => c.co.includes('gmb'));
     if (pool.length === 0) return null;
     if (activeDestTc) {
       const target = normZh(activeDestTc);
@@ -247,7 +292,6 @@ function matchSlimRecord(
   const sameCo = candidates.filter((c) => c.co.includes(coKey));
   if (sameCo.length === 0) return null;
 
-  // Match bound + serviceType + destination
   const exact = sameCo.find(
     (c) => c.b[coKey] === route.bound && c.st === route.serviceType
   );
@@ -290,7 +334,6 @@ export async function getRouteFareAndSchedule(
   const isHoliday = ds.holidays.includes(hkNow.yyyymmdd);
   const effectiveDayIdx = isHoliday ? 0 : hkNow.dayIdx;
 
-  // 1. Fares
   const useHolidayFare =
     (isHoliday || hkNow.dayIdx === 0) &&
     Array.isArray(rec.faresHoliday) &&
@@ -299,7 +342,6 @@ export async function getRouteFareAndSchedule(
   const stopFares = rawFares.map((f) => (f ? String(f) : ''));
   const fullFare = stopFares.find((f) => f && f !== '0') || stopFares[0] || null;
 
-  // 2. Timetable & First/Last Bus + Current Service Status
   const timetableGroups: TimetableDayGroup[] = [];
   let todayMinStart = Number.POSITIVE_INFINITY;
   let todayMaxEnd = Number.NEGATIVE_INFINITY;
@@ -324,13 +366,11 @@ export async function getRouteFareAndSchedule(
       let groupLastStr = '';
 
       for (const [startHhmm, val] of entries) {
-        let sMin = parseHhmmToMinutes(startHhmm);
-        // Handle post-midnight times written as 00:xx / 01:xx when day already started in afternoon/evening
+        const sMin = parseHhmmToMinutes(startHhmm);
         const endHhmm = val?.[0] || null;
         const headSec = val?.[1] ? parseInt(val[1], 10) : null;
         let eMin = endHhmm ? parseHhmmToMinutes(endHhmm) : sMin;
         if (endHhmm && eMin < sMin) {
-          // Crosses midnight (e.g. 20:30 -> 00:00 or 23:00 -> 00:30)
           eMin += 1440;
         }
         if (sMin < groupFirstMin) {
@@ -371,10 +411,8 @@ export async function getRouteFareAndSchedule(
     }
   }
 
-  // Sort timetable so today's schedule appears first
   timetableGroups.sort((a, b) => (a.isToday === b.isToday ? 0 : a.isToday ? -1 : 1));
 
-  // Determine service status based on current Hong Kong time
   let serviceStatus: ServiceStatus = 'unknown';
   let serviceStatusMessage = '';
 
@@ -384,7 +422,6 @@ export async function getRouteFareAndSchedule(
       serviceStatusMessage = '今日不設服務（此路線只於指定日子行駛）';
     } else {
       const nowMin = hkNow.minutesSinceMidnight;
-      // Allow checking post-midnight continuation (e.g. 00:15 when last bus is 24:30 = 1470)
       const inRegularWindow = nowMin >= todayMinStart && nowMin <= todayMaxEnd + 15;
       const inAfterMidnightWindow =
         todayMaxEnd >= 1440 && nowMin + 1440 <= todayMaxEnd + 15;
@@ -394,7 +431,7 @@ export async function getRouteFareAndSchedule(
         serviceStatusMessage = `服務中 · 首班 ${todayFirstStr} · 尾班 ${todayLastStr}`;
       } else if (nowMin < todayMinStart) {
         serviceStatus = 'before_first';
-        serviceStatusMessage = `現時已過服務時間，尚未開出首班車（今日首班車 ${todayFirstStr}）`;
+        serviceStatusMessage = `尚未開出首班車（今日首班車 ${todayFirstStr}）`;
       } else {
         serviceStatus = 'after_last';
         serviceStatusMessage = `已過今日尾班車時間（尾班車 ${todayLastStr}），現時已無班次`;
