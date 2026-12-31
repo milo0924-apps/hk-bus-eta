@@ -42,6 +42,7 @@ interface SettingsViewProps {
   checkingUpdate: boolean;
   pwaUpdateReady: boolean;
   onOpenGuide: () => void;
+  onOpenUpdateModal: () => void;
   onCheckUpdate: () => void;
   onApplyPwaUpdate: () => void;
   onInstallPwa: () => void;
@@ -65,6 +66,7 @@ export function SettingsView({
   checkingUpdate,
   pwaUpdateReady,
   onOpenGuide,
+  onOpenUpdateModal,
   onCheckUpdate,
   onApplyPwaUpdate,
   onInstallPwa,
@@ -228,15 +230,13 @@ export function SettingsView({
               </p>
             )}
             {updateInfo.hasUpdate && (
-              <a
-                href={updateInfo.apkDownloadUrl || updateInfo.releaseUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-full py-2 px-3 rounded-xl bg-amber-500 text-slate-950 font-bold flex items-center justify-center gap-1.5 hover:bg-amber-400 transition"
+              <button
+                onClick={onOpenUpdateModal}
+                className="w-full py-2.5 px-3 rounded-xl bg-amber-500 text-slate-950 font-bold flex items-center justify-center gap-1.5 hover:bg-amber-400 transition"
               >
                 <Download className="w-3.5 h-3.5" />
-                一鍵下載最新 v{updateInfo.latestVersion} APK 安裝更新
-              </a>
+                立即在 App 內下載並安裝 v{updateInfo.latestVersion}
+              </button>
             )}
           </div>
         )}

@@ -44,6 +44,27 @@ jobs:
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
+      - name: Configure persistent Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/hk-bus-eta.jks
+            cat <<EOF > android/keystore.properties
+          storeFile=../hk-bus-eta.jks
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          keyPassword=$ANDROID_KEY_PASSWORD
+          EOF
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+        id: signing
+
       - name: Read app version
         id: version
         run: |
@@ -51,18 +72,27 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Build Android APK
+      - name: Build signed Android APK
         working-directory: android
         run: |
           sed -i 's/\r$//' gradlew
           chmod +x gradlew
-          ./gradlew assembleDebug
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            ./gradlew assembleRelease
+          else
+            ./gradlew assembleDebug
+          fi
 
       - name: Prepare APK filename
         run: |
           mkdir -p release-assets
-          cp android/app/build/outputs/apk/debug/app-debug.apk "release-assets/hk-bus-eta-v${{ steps.version.outputs.version }}.apk"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "release-assets/hk-bus-eta-latest.apk"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            SRC="android/app/build/outputs/apk/release/app-release.apk"
+          else
+            SRC="android/app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          cp "$SRC" "release-assets/hk-bus-eta-v${{ steps.version.outputs.version }}.apk"
+          cp "$SRC" "release-assets/hk-bus-eta-latest.apk"
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
@@ -77,7 +107,7 @@ jobs:
           TAG="${{ steps.version.outputs.tag }}"
           APK_FILE="release-assets/hk-bus-eta-v${{ steps.version.outputs.version }}.apk"
           APK_LATEST="release-assets/hk-bus-eta-latest.apk"
-          NOTES="自動建置版本 ${TAG}（支援 Galaxy Z Fold 6 摺疊屏、返回鍵修正、分段收費及首尾班車更表、附近自動定位與點到點路線顯示、Google Maps 中文搜尋連動、首次使用教學及 App 內自動更新）。"
+          NOTES="自動建置正式簽章版本 ${TAG}（支援 App 內自動檢查更新並直接下載安裝、固定簽章無縫覆蓋保留收藏、Galaxy Z Fold 6 摺疊屏雙欄介面、分段收費與首尾班車更表、點到點規劃及 Google Maps 連動）。"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_FILE" "$APK_LATEST" --clobber
           else

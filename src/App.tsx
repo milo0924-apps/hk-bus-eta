@@ -46,6 +46,7 @@ import { NearbyView } from './components/NearbyView';
 import { SettingsView } from './components/SettingsView';
 import { RouteDetailView } from './components/RouteDetailView';
 import { GuideModal } from './components/GuideModal';
+import { UpdateModal } from './components/UpdateModal';
 
 type TabId = 'favorites' | 'search' | 'planner' | 'nearby' | 'settings';
 
@@ -115,10 +116,12 @@ export default function App() {
 
   // In-App Auto-Update state
   const [updateInfo, setUpdateInfo] = useState<ReleaseUpdateInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [dismissedUpdateBanner, setDismissedUpdateBanner] = useState(false);
   const [pwaUpdateReady, setPwaUpdateReady] = useState(false);
   const updateSwRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
+  const autoPromptedUpdateRef = useRef(false);
 
   // PWA install prompt
   const [deferredPrompt, setDeferredPrompt] =
@@ -127,12 +130,13 @@ export default function App() {
   // Refs for fresh state inside Capacitor native backButton listener
   const navStateRef = useRef({
     guideOpen,
+    updateModalOpen,
     selectedRoute,
     tab,
   });
   useEffect(() => {
-    navStateRef.current = { guideOpen, selectedRoute, tab };
-  }, [guideOpen, selectedRoute, tab]);
+    navStateRef.current = { guideOpen, updateModalOpen, selectedRoute, tab };
+  }, [guideOpen, updateModalOpen, selectedRoute, tab]);
 
   // 0. Show first-visit Guide modal automatically on Web/PWA (not inside installed APK)
   useEffect(() => {
@@ -167,7 +171,17 @@ export default function App() {
     let removeListener: (() => Promise<void>) | null = null;
 
     CapApp.addListener('backButton', () => {
-      const { guideOpen: gOpen, selectedRoute: sRoute, tab: curTab } = navStateRef.current;
+      const {
+        guideOpen: gOpen,
+        updateModalOpen: uOpen,
+        selectedRoute: sRoute,
+        tab: curTab,
+      } = navStateRef.current;
+
+      if (uOpen) {
+        setUpdateModalOpen(false);
+        return;
+      }
 
       if (gOpen) {
         handleCloseGuide();
@@ -234,13 +248,21 @@ export default function App() {
     }
   }, []);
 
-  // 3. Auto-check GitHub Releases for newer APK on startup & preload fare/timetable index in background
-  const handleCheckUpdate = useCallback(async () => {
+  // 3. Auto-check GitHub Releases right on APK launch & prompt in-app install modal immediately
+  const handleCheckUpdate = useCallback(async (isAutoLaunch = false) => {
     setCheckingUpdate(true);
     try {
       const info = await checkForAppUpdate();
       setUpdateInfo(info);
-      if (info.hasUpdate) setDismissedUpdateBanner(false);
+      if (info.hasUpdate) {
+        setDismissedUpdateBanner(false);
+        if (Capacitor.isNativePlatform()) {
+          if (!isAutoLaunch || !autoPromptedUpdateRef.current) {
+            autoPromptedUpdateRef.current = true;
+            setUpdateModalOpen(true);
+          }
+        }
+      }
     } catch {
       // Silent fail on offline startup
     } finally {
@@ -249,12 +271,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      handleCheckUpdate();
-      // Warm up HK fare & timetable dataset in background so route fares appear immediately
+    const checkTimer = setTimeout(() => {
+      handleCheckUpdate(true);
+    }, 600);
+    const fareTimer = setTimeout(() => {
       ensureFareDatasetLoaded().catch(() => {});
-    }, 2000);
-    return () => clearTimeout(timer);
+    }, 1800);
+    return () => {
+      clearTimeout(checkTimer);
+      clearTimeout(fareTimer);
+    };
   }, [handleCheckUpdate]);
 
   // 4. Receive shared route text from Google Maps
@@ -609,7 +635,8 @@ export default function App() {
               setIsFirstVisitGuide(false);
               setGuideOpen(true);
             }}
-            onCheckUpdate={handleCheckUpdate}
+            onOpenUpdateModal={() => setUpdateModalOpen(true)}
+            onCheckUpdate={() => handleCheckUpdate(false)}
             onApplyPwaUpdate={handleApplyPwaUpdate}
             onInstallPwa={handleInstallPwa}
             onUpdateSettings={handleUpdateSettings}
@@ -794,15 +821,13 @@ export default function App() {
                   新版本 v{updateInfo.latestVersion} 已發布！
                 </span>
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <a
-                    href={updateInfo.apkDownloadUrl || updateInfo.releaseUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                  <button
+                    onClick={() => setUpdateModalOpen(true)}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 text-amber-400 font-bold"
                   >
                     <Download className="w-3 h-3" />
-                    下載更新
-                  </a>
+                    {Capacitor.isNativePlatform() ? 'App 內更新' : '下載更新'}
+                  </button>
                   <button
                     onClick={() => setDismissedUpdateBanner(true)}
                     className="p-1 rounded hover:bg-black/10"
@@ -923,6 +948,13 @@ export default function App() {
         canInstallPwa={Boolean(deferredPrompt)}
         onInstallPwa={handleInstallPwa}
         onClose={handleCloseGuide}
+      />
+
+      {/* Native In-App APK Update & Installer Modal */}
+      <UpdateModal
+        open={updateModalOpen}
+        updateInfo={updateInfo}
+        onClose={() => setUpdateModalOpen(false)}
       />
 
       {/* Android Double-Back Exit Toast */}
