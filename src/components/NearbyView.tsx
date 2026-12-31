@@ -15,7 +15,7 @@ import type {
   UnifiedRoute,
 } from '../types/transit';
 import {
-  fetchKmbStopAllEtas,
+  fetchKmbMergedStopsEtas,
   findNearbyStops,
   HK_PRESET_LOCATIONS,
 } from '../services/transitApi';
@@ -44,9 +44,9 @@ export function NearbyView({
   const [error, setError] = useState<string | null>(null);
   const [stops, setStops] = useState<NearbyStopItem[]>([]);
   const [expandedStopId, setExpandedStopId] = useState<string | null>(null);
-  const [stopEtas, setStopEtas] = useState<Map<string, Map<string, EtaEntry[]>>>(
-    new Map()
-  );
+  const [stopEtas, setStopEtas] = useState<
+    Map<string, Map<string, { stopId: string; etas: EtaEntry[] }>>
+  >(new Map());
   const [loadingEtaStopId, setLoadingEtaStopId] = useState<string | null>(null);
   const didAutoLocate = useRef(false);
 
@@ -54,7 +54,9 @@ export function NearbyView({
     if (stop.co !== 'KMB' && stop.co !== 'LWB') return;
     setLoadingEtaStopId(stop.stopId);
     try {
-      const grouped = await fetchKmbStopAllEtas(stop.stopId);
+      const grouped = await fetchKmbMergedStopsEtas(
+        stop.stopIds?.length ? stop.stopIds : [stop.stopId]
+      );
       setStopEtas((prev) => {
         const next = new Map(prev);
         next.set(stop.stopId, grouped);
@@ -237,11 +239,16 @@ export function NearbyView({
                   className="w-full text-left px-3.5 py-3 flex items-start justify-between gap-2"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="font-bold text-sm text-slate-900 dark:text-white truncate">
                         {stop.nameTc}
                       </span>
                       <CompanyBadge co={stop.co} compact />
+                      {stop.stopIds.length > 1 && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-medium">
+                          {stop.stopIds.length} 個站位
+                        </span>
+                      )}
                     </div>
                     {settings.showEnglishName && stop.nameEn && (
                       <div className="text-[11px] text-slate-400 truncate mt-0.5">
@@ -252,7 +259,7 @@ export function NearbyView({
                     {/* Collapsed point-to-point route preview */}
                     {!isExpanded && stop.routes.length > 0 && (
                       <div className="mt-2 space-y-1">
-                        {stop.routes.slice(0, 3).map((r) => (
+                        {stop.routes.slice(0, 5).map((r) => (
                           <div
                             key={`${r.route}-${r.bound}-${r.serviceType}`}
                             className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300"
@@ -265,9 +272,9 @@ export function NearbyView({
                             </span>
                           </div>
                         ))}
-                        {stop.routes.length > 3 && (
+                        {stop.routes.length > 5 && (
                           <div className="text-[11px] text-amber-600 dark:text-amber-400 font-medium pt-0.5">
-                            還有 {stop.routes.length - 3} 條途經路線，點擊查看即時到站
+                            還有 {stop.routes.length - 5} 條途經路線，點擊查看全部即時到站
                           </div>
                         )}
                       </div>
@@ -294,7 +301,15 @@ export function NearbyView({
                         <span>正在載入此站所有實時班次...</span>
                       </div>
                     ) : grouped && grouped.size > 0 ? (
-                      Array.from(grouped.entries()).map(([key, etas]) => {
+                      Array.from(grouped.entries())
+                        .filter(([key]) => {
+                          if (stop.routes.length === 0) return true;
+                          const [rn, bd, st] = key.split('|');
+                          return stop.routes.some(
+                            (r) => r.route === rn && r.bound === bd && r.serviceType === st
+                          );
+                        })
+                        .map(([key, { stopId: bayStopId, etas }]) => {
                         const [routeNum, bound, serviceType] = key.split('|');
                         const matchedRoute = allRoutes.find(
                           (r) =>
@@ -311,7 +326,7 @@ export function NearbyView({
                             key={key}
                             onClick={() => {
                               if (matchedRoute) {
-                                onOpenRouteAtStop(matchedRoute, stop.stopId);
+                                onOpenRouteAtStop(matchedRoute, bayStopId);
                               }
                             }}
                             className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition"
@@ -354,7 +369,7 @@ export function NearbyView({
                         <div className="text-[11px] text-slate-400">
                           現時暫無即時班次，可點選路線查看更表及尾班車：
                         </div>
-                        {stop.routes.slice(0, 8).map((r) => {
+                        {stop.routes.slice(0, 12).map((r) => {
                           const matchedRoute = allRoutes.find(
                             (ar) =>
                               ar.route === r.route &&
@@ -366,7 +381,7 @@ export function NearbyView({
                             <button
                               key={`${r.route}-${r.bound}-${r.serviceType}`}
                               onClick={() =>
-                                matchedRoute && onOpenRouteAtStop(matchedRoute, stop.stopId)
+                                matchedRoute && onOpenRouteAtStop(matchedRoute, r.stopId)
                               }
                               className="w-full text-left px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-xs"
                             >

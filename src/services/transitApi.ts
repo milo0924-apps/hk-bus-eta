@@ -935,8 +935,22 @@ export function sortEtaEntries(a: EtaEntry, b: EtaEntry): number {
   return a.minutes - b.minutes;
 }
 
+function normalizeNearbyStationKey(nameTc: string): string {
+  return nameTc
+    .replace(/\([^)]*\)|（[^）]*）/g, '')
+    .replace(/[A-Z]{1,3}\d{2,4}$/gi, '')
+    .replace(/巴士總站/g, '總站')
+    .replace(/公共運輸交匯處/g, '總站')
+    .replace(/[\s,，.。·\-]/g, '')
+    .trim();
+}
+
+function cleanDisplayStopName(nameTc: string): string {
+  return nameTc.replace(/\s*\([A-Z]{1,3}\d{2,4}\)\s*$/i, '').trim();
+}
+
 // ============================================================
-// 6. GPS Nearby Stops & Stop-Level Live ETAs
+// 6. GPS Nearby Stops (Merged by Same Station Name) & Live ETAs
 // ============================================================
 export async function findNearbyStops(
   lat: number,
@@ -955,14 +969,13 @@ export async function findNearbyStops(
     routeLookup.set(r.id, r);
   }
 
-  // Find nearby KMB/LWB stops
+  // Find nearby KMB/LWB stops (fetch up to 48 bays so multi-bay termini merge completely)
   const nearKmb: { raw: KmbStopRaw; dist: number }[] = [];
   for (const s of stopsMap.values()) {
     const sLat = parseFloat(s.lat);
     const sLng = parseFloat(s.long);
     if (Number.isNaN(sLat) || Number.isNaN(sLng)) continue;
-    // Fast bounding box pre-filter (~0.008 deg ≈ 880m)
-    if (Math.abs(sLat - lat) > 0.01 || Math.abs(sLng - lng) > 0.01) continue;
+    if (Math.abs(sLat - lat) > 0.012 || Math.abs(sLng - lng) > 0.012) continue;
     const d = haversineMeters(lat, lng, sLat, sLng);
     if (d <= radiusMeters) {
       nearKmb.push({ raw: s, dist: d });
@@ -970,17 +983,38 @@ export async function findNearbyStops(
   }
 
   nearKmb.sort((a, b) => a.dist - b.dist);
-  const topKmb = nearKmb.slice(0, 28);
+  const topKmb = nearKmb.slice(0, 48);
   const topKmbIds = new Set(topKmb.map((x) => x.raw.stop));
 
-  // Map routes serving each nearby KMB stop
-  const stopRoutesMap = new Map<string, NearbyStopItem['routes']>();
+  // Track max seq per route so we can hide alighting-only terminus stops when departing route exists
+  const maxSeqByRoute = new Map<string, number>();
+  for (const rs of routeStops) {
+    const rk = `KMB|${rs.route}|${rs.bound}|${rs.service_type}`;
+    const sq = parseInt(rs.seq, 10);
+    const prev = maxSeqByRoute.get(rk) || 0;
+    if (sq > prev) maxSeqByRoute.set(rk, sq);
+  }
+
+  // Map routes serving each nearby KMB bay
+  const stopRoutesMap = new Map<
+    string,
+    (NearbyStopItem['routes'][number] & { isLastStop: boolean })[]
+  >();
   for (const rs of routeStops) {
     if (!topKmbIds.has(rs.stop)) continue;
     const key = `KMB|${rs.route}|${rs.bound}|${rs.service_type}`;
     const meta = routeLookup.get(key);
+    const sq = parseInt(rs.seq, 10);
+    const isLastStop = sq > 1 && sq === (maxSeqByRoute.get(key) || 0);
     const list = stopRoutesMap.get(rs.stop) || [];
-    if (!list.some((x) => x.route === rs.route && x.bound === rs.bound && x.serviceType === rs.service_type)) {
+    if (
+      !list.some(
+        (x) =>
+          x.route === rs.route &&
+          x.bound === rs.bound &&
+          x.serviceType === rs.service_type
+      )
+    ) {
       list.push({
         route: rs.route,
         bound: rs.bound,
@@ -989,24 +1023,83 @@ export async function findNearbyStops(
         origTc: meta?.origTc || '',
         co: meta?.co || detectKmbCompany(rs.route),
         isJoint: meta?.isJoint,
+        stopId: rs.stop,
+        isLastStop,
       });
       stopRoutesMap.set(rs.stop, list);
     }
   }
 
-  const results: NearbyStopItem[] = topKmb.map(({ raw, dist }) => {
-    const rts = (stopRoutesMap.get(raw.stop) || []).sort((a, b) =>
-      compareRouteNumbers(a.route, b.route)
+  // Group & merge bays sharing the same station name within 250m of each other!
+  const mergedGroups: {
+    normKey: string;
+    item: NearbyStopItem;
+    rawRoutes: (NearbyStopItem['routes'][number] & { isLastStop: boolean })[];
+  }[] = [];
+
+  for (const { raw, dist } of topKmb) {
+    const sLat = parseFloat(raw.lat);
+    const sLng = parseFloat(raw.long);
+    const normKey = normalizeNearbyStationKey(raw.name_tc);
+    const bayRoutes = stopRoutesMap.get(raw.stop) || [];
+
+    const existing = mergedGroups.find(
+      (g) =>
+        g.normKey === normKey &&
+        haversineMeters(g.item.lat, g.item.lng, sLat, sLng) <= 250
     );
+
+    if (existing) {
+      if (!existing.item.stopIds.includes(raw.stop)) {
+        existing.item.stopIds.push(raw.stop);
+      }
+      if (Math.round(dist) < existing.item.distanceMeters) {
+        existing.item.distanceMeters = Math.round(dist);
+      }
+      for (const rt of bayRoutes) {
+        if (
+          !existing.rawRoutes.some(
+            (x) =>
+              x.route === rt.route &&
+              x.bound === rt.bound &&
+              x.serviceType === rt.serviceType
+          )
+        ) {
+          existing.rawRoutes.push(rt);
+        }
+      }
+    } else {
+      mergedGroups.push({
+        normKey,
+        item: {
+          stopId: raw.stop,
+          stopIds: [raw.stop],
+          co: bayRoutes[0]?.co === 'LWB' ? 'LWB' : 'KMB',
+          nameTc: cleanDisplayStopName(raw.name_tc),
+          nameEn: raw.name_en,
+          lat: sLat,
+          lng: sLng,
+          distanceMeters: Math.round(dist),
+          routes: [],
+        },
+        rawRoutes: [...bayRoutes],
+      });
+    }
+  }
+
+  const results: NearbyStopItem[] = mergedGroups.map(({ item, rawRoutes }) => {
+    // Filter out alighting-only last stops if the same route also boards here (e.g. terminus!)
+    const boardingSet = new Set(
+      rawRoutes.filter((r) => !r.isLastStop).map((r) => r.route)
+    );
+    const cleaned = rawRoutes
+      .filter((r) => !(r.isLastStop && boardingSet.has(r.route)))
+      .map(({ isLastStop: _omit, ...rest }) => rest)
+      .sort((a, b) => compareRouteNumbers(a.route, b.route));
+
     return {
-      stopId: raw.stop,
-      co: rts[0]?.co === 'LWB' ? 'LWB' : 'KMB',
-      nameTc: raw.name_tc,
-      nameEn: raw.name_en,
-      lat: parseFloat(raw.lat),
-      lng: parseFloat(raw.long),
-      distanceMeters: Math.round(dist),
-      routes: rts,
+      ...item,
+      routes: cleaned,
     };
   });
 
@@ -1016,8 +1109,9 @@ export async function findNearbyStops(
     if (d <= radiusMeters) {
       results.push({
         stopId: cs.stopId,
+        stopIds: [cs.stopId],
         co: 'CTB',
-        nameTc: cs.nameTc,
+        nameTc: cleanDisplayStopName(cs.nameTc),
         nameEn: cs.nameEn,
         lat: cs.lat,
         lng: cs.lng,
@@ -1059,6 +1153,47 @@ export async function fetchKmbStopAllEtas(
     grouped.set(k, arr.sort(sortEtaEntries));
   }
   return grouped;
+}
+
+/**
+ * Fetch live ETAs across ALL merged bay stopIds of a station in parallel,
+ * returning a merged map of routeKey -> { stopId, etas }.
+ */
+export async function fetchKmbMergedStopsEtas(
+  stopIds: string[]
+): Promise<Map<string, { stopId: string; etas: EtaEntry[] }>> {
+  const uniqueIds = Array.from(new Set(stopIds));
+  const perBay = await Promise.all(
+    uniqueIds.map(async (id) => ({
+      stopId: id,
+      map: await fetchKmbStopAllEtas(id).catch(() => new Map<string, EtaEntry[]>()),
+    }))
+  );
+
+  const merged = new Map<string, { stopId: string; etas: EtaEntry[] }>();
+  for (const { stopId, map } of perBay) {
+    for (const [key, etas] of map.entries()) {
+      const timed = etas.filter((e) => e.minutes !== null);
+      if (timed.length === 0) continue;
+      const existing = merged.get(key);
+      if (!existing) {
+        merged.set(key, { stopId, etas: timed });
+      } else {
+        // Keep the bay with the soonest valid departure
+        const curMin = existing.etas[0]?.minutes ?? 999;
+        const newMin = timed[0]?.minutes ?? 999;
+        if (newMin < curMin) {
+          merged.set(key, { stopId, etas: timed });
+        }
+      }
+    }
+  }
+
+  // Sort merged entries cleanly by route number
+  const sortedEntries = Array.from(merged.entries()).sort(([kA], [kB]) =>
+    compareRouteNumbers(kA.split('|')[0], kB.split('|')[0])
+  );
+  return new Map(sortedEntries);
 }
 
 export const HK_PRESET_LOCATIONS = [

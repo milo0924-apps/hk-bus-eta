@@ -95,6 +95,8 @@ export interface FavoriteItem {
 
 export interface NearbyStopItem {
   stopId: string;
+  /** All merged bay stop IDs when multiple platforms share the same station name */
+  stopIds: string[];
   co: BusCompany;
   nameTc: string;
   nameEn: string;
@@ -109,6 +111,7 @@ export interface NearbyStopItem {
     origTc: string;
     co: BusCompany;
     isJoint?: boolean;
+    stopId: string;
     gmbRegion?: GmbRegion;
     gmbRouteId?: number;
     gmbRouteSeq?: number;
