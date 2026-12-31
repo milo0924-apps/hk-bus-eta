@@ -1,0 +1,790 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Bus,
+  Download,
+  MapPin,
+  Moon,
+  Navigation,
+  RefreshCw,
+  Search,
+  Settings,
+  Star,
+  Sun,
+  X,
+} from 'lucide-react';
+import { Capacitor } from '@capacitor/core';
+import { StatusBar, Style } from '@capacitor/status-bar';
+import { Haptics, ImpactStyle } from '@capacitor/haptics';
+import { registerSW } from 'virtual:pwa-register';
+import type {
+  AppSettings,
+  CatalogStatus,
+  FavoriteGroup,
+  FavoriteItem,
+  UnifiedRoute,
+} from './types/transit';
+import { loadRouteCatalog } from './services/transitApi';
+import {
+  loadFavorites,
+  loadGroups,
+  loadRecentSearches,
+  loadSettings,
+  saveFavorites,
+  saveGroups,
+  saveRecentSearch,
+  saveSettings,
+} from './services/storage';
+import { checkForAppUpdate, type ReleaseUpdateInfo } from './services/updater';
+import { useFoldableLayout } from './hooks/useFoldableLayout';
+import { FavoritesView } from './components/FavoritesView';
+import { SearchView } from './components/SearchView';
+import { PlannerView } from './components/PlannerView';
+import { NearbyView } from './components/NearbyView';
+import { SettingsView } from './components/SettingsView';
+import { RouteDetailView } from './components/RouteDetailView';
+
+type TabId = 'favorites' | 'search' | 'planner' | 'nearby' | 'settings';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+declare global {
+  interface Window {
+    __HKBUS_SHARED_TEXT__?: string;
+  }
+}
+
+const NAV_ITEMS: { id: TabId; label: string; icon: typeof Star }[] = [
+  { id: 'favorites', label: '常用', icon: Star },
+  { id: 'search', label: '搜尋', icon: Search },
+  { id: 'planner', label: '規劃', icon: Navigation },
+  { id: 'nearby', label: '附近', icon: MapPin },
+  { id: 'settings', label: '設定', icon: Settings },
+];
+
+export default function App() {
+  const layout = useFoldableLayout();
+
+  const [tab, setTab] = useState<TabId>('favorites');
+  const [routes, setRoutes] = useState<UnifiedRoute[]>([]);
+  const [loadingCatalog, setLoadingCatalog] = useState(true);
+  const [catalogStatus, setCatalogStatus] = useState<CatalogStatus>({
+    kmbLoaded: false,
+    ctbLoaded: false,
+    gmbLoaded: false,
+    kmbCount: 0,
+    ctbCount: 0,
+    gmbCount: 0,
+    lastUpdated: null,
+    errors: [],
+  });
+
+  const [favorites, setFavorites] = useState<FavoriteItem[]>(loadFavorites);
+  const [groups, setGroups] = useState<FavoriteGroup[]>(loadGroups);
+  const [activeGroupId, setActiveGroupId] = useState<string>('ALL');
+  const [settings, setSettings] = useState<AppSettings>(loadSettings);
+  const [recentSearches, setRecentSearches] = useState<string[]>(loadRecentSearches);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Shared text from Google Maps (Android Share Intent or PWA Share Target)
+  const [sharedText, setSharedText] = useState('');
+
+  // Currently inspected route (fullscreen on Cover Screen, or right pane on Unfolded Z Fold 6)
+  const [selectedRoute, setSelectedRoute] = useState<UnifiedRoute | null>(null);
+  const [selectedStopId, setSelectedStopId] = useState<string | undefined>(undefined);
+
+  // Auto-refresh countdown state
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [countdown, setCountdown] = useState(settings.refreshIntervalSec);
+
+  // In-App Auto-Update state (GitHub Release APK + PWA Service Worker)
+  const [updateInfo, setUpdateInfo] = useState<ReleaseUpdateInfo | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [dismissedUpdateBanner, setDismissedUpdateBanner] = useState(false);
+  const [pwaUpdateReady, setPwaUpdateReady] = useState(false);
+  const updateSwRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
+
+  // PWA install prompt
+  const [deferredPrompt, setDeferredPrompt] =
+    useState<BeforeInstallPromptEvent | null>(null);
+
+  // 1. Register PWA Service Worker auto-update
+  useEffect(() => {
+    if (Capacitor.isNativePlatform()) return;
+    try {
+      const updateSW = registerSW({
+        immediate: true,
+        onNeedRefresh() {
+          setPwaUpdateReady(true);
+        },
+      });
+      updateSwRef.current = updateSW;
+    } catch {
+      // Ignore in dev or unsupported contexts
+    }
+  }, []);
+
+  // 2. Auto-check GitHub Releases for newer APK on startup
+  const handleCheckUpdate = useCallback(async () => {
+    setCheckingUpdate(true);
+    try {
+      const info = await checkForAppUpdate();
+      setUpdateInfo(info);
+      if (info.hasUpdate) setDismissedUpdateBanner(false);
+    } catch {
+      // Silent fail on offline startup
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      handleCheckUpdate();
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [handleCheckUpdate]);
+
+  // 3. Receive shared route text from Google Maps (Android Intent OR PWA Share Target URL)
+  useEffect(() => {
+    const consumeShare = (text: string) => {
+      const clean = text.trim();
+      if (!clean) return;
+      setSharedText(clean);
+      setTab('planner');
+      if (!layout.isExpanded) setSelectedRoute(null);
+    };
+
+    // Check URL query params (PWA Share Target)
+    const params = new URLSearchParams(window.location.search);
+    const urlShared = [
+      params.get('share_title'),
+      params.get('share_text'),
+      params.get('share_url'),
+    ]
+      .filter(Boolean)
+      .join(' ');
+    if (urlShared) {
+      consumeShare(urlShared);
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+
+    // Check Android initial share text
+    if (window.__HKBUS_SHARED_TEXT__) {
+      consumeShare(window.__HKBUS_SHARED_TEXT__);
+      window.__HKBUS_SHARED_TEXT__ = undefined;
+    }
+
+    // Listen for live Android onNewIntent shares
+    const onShared = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail) consumeShare(detail);
+    };
+    window.addEventListener('hkbus-shared-text', onShared);
+    return () => window.removeEventListener('hkbus-shared-text', onShared);
+  }, [layout.isExpanded]);
+
+  // Apply theme (Dark / Light / System) + Android StatusBar style
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const applyTheme = () => {
+      const isDark =
+        settings.theme === 'dark' ||
+        (settings.theme === 'system' && media.matches);
+      document.documentElement.classList.toggle('dark', isDark);
+
+      const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+      if (themeColorMeta) {
+        themeColorMeta.setAttribute('content', isDark ? '#090d16' : '#ffffff');
+      }
+
+      if (Capacitor.isNativePlatform()) {
+        StatusBar.setStyle({ style: isDark ? Style.Dark : Style.Light }).catch(
+          () => {}
+        );
+        StatusBar.setBackgroundColor({
+          color: isDark ? '#090d16' : '#ffffff',
+        }).catch(() => {});
+      }
+    };
+
+    applyTheme();
+    media.addEventListener('change', applyTheme);
+    return () => media.removeEventListener('change', applyTheme);
+  }, [settings.theme]);
+
+  // Capture PWA beforeinstallprompt
+  useEffect(() => {
+    const handler = (e: Event) => {
+      e.preventDefault();
+      setDeferredPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener('beforeinstallprompt', handler);
+    return () => window.removeEventListener('beforeinstallprompt', handler);
+  }, []);
+
+  // Load HK transit catalog (KMB/LWB + CTB + GMB)
+  const fetchCatalog = useCallback((force = false) => {
+    setLoadingCatalog(true);
+    loadRouteCatalog(force, (partialRoutes, st) => {
+      setRoutes(partialRoutes);
+      setCatalogStatus(st);
+    })
+      .then(({ routes: finalRoutes, status }) => {
+        setRoutes(finalRoutes);
+        setCatalogStatus(status);
+      })
+      .finally(() => setLoadingCatalog(false));
+  }, []);
+
+  useEffect(() => {
+    fetchCatalog(false);
+  }, [fetchCatalog]);
+
+  // Auto-refresh countdown timer
+  useEffect(() => {
+    setCountdown(settings.refreshIntervalSec);
+    if (settings.refreshIntervalSec <= 0) return;
+
+    const timer = setInterval(() => {
+      setCountdown((prev) => {
+        if (prev <= 1) {
+          setRefreshTick((t) => t + 1);
+          return settings.refreshIntervalSec;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+
+    return () => clearInterval(timer);
+  }, [settings.refreshIntervalSec]);
+
+  const triggerManualRefresh = () => {
+    setRefreshTick((t) => t + 1);
+    setCountdown(settings.refreshIntervalSec);
+    if (Capacitor.isNativePlatform()) {
+      Haptics.impact({ style: ImpactStyle.Light }).catch(() => {});
+    }
+  };
+
+  // Route selection
+  const handleSelectRoute = (route: UnifiedRoute, stopId?: string) => {
+    setSelectedRoute(route);
+    setSelectedStopId(stopId);
+    setRecentSearches(saveRecentSearch(route.route));
+  };
+
+  const handleOpenFavorite = (fav: FavoriteItem) => {
+    const matched = routes.find(
+      (r) =>
+        r.route === fav.route &&
+        r.co === fav.co &&
+        (fav.co === 'GMB'
+          ? r.gmbRegion === fav.gmbRegion
+          : r.bound === fav.bound && r.serviceType === fav.serviceType)
+    );
+    const routeObj: UnifiedRoute = matched
+      ? {
+          ...matched,
+          gmbRouteId: fav.gmbRouteId ?? matched.gmbRouteId,
+          gmbRouteSeq: fav.gmbRouteSeq ?? matched.gmbRouteSeq,
+        }
+      : {
+          id: `${fav.co}|${fav.route}|${fav.bound}|${fav.serviceType}`,
+          route: fav.route,
+          co: fav.co,
+          isJoint: fav.isJoint,
+          bound: fav.bound,
+          serviceType: fav.serviceType,
+          origTc: fav.origTc,
+          origEn: '',
+          destTc: fav.destTc,
+          destEn: '',
+          gmbRegion: fav.gmbRegion,
+          gmbRouteId: fav.gmbRouteId,
+          gmbRouteSeq: fav.gmbRouteSeq,
+          gmbDescriptionTc: fav.gmbDescriptionTc,
+        };
+    handleSelectRoute(routeObj, fav.stopId);
+  };
+
+  // Favorites CRUD
+  const handleToggleFavorite = (
+    payload: Omit<FavoriteItem, 'addedAt'>,
+    groupId?: string
+  ) => {
+    setFavorites((prev) => {
+      const exists = prev.some((f) => f.id === payload.id);
+      const next = exists
+        ? prev.filter((f) => f.id !== payload.id)
+        : [
+            {
+              ...payload,
+              groupId: groupId || payload.groupId || groups[0]?.id || 'other',
+              addedAt: Date.now(),
+            },
+            ...prev,
+          ];
+      saveFavorites(next);
+      return next;
+    });
+    if (Capacitor.isNativePlatform()) {
+      Haptics.impact({ style: ImpactStyle.Medium }).catch(() => {});
+    }
+  };
+
+  const handleRemoveFavorite = (id: string) => {
+    setFavorites((prev) => {
+      const next = prev.filter((f) => f.id !== id);
+      saveFavorites(next);
+      return next;
+    });
+  };
+
+  const handleMoveFavorite = (id: string, dir: 'up' | 'down') => {
+    setFavorites((prev) => {
+      const idx = prev.findIndex((f) => f.id === id);
+      if (idx < 0) return prev;
+      const target = dir === 'up' ? idx - 1 : idx + 1;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      [copy[idx], copy[target]] = [copy[target], copy[idx]];
+      saveFavorites(copy);
+      return copy;
+    });
+  };
+
+  const handleChangeFavoriteGroup = (id: string, groupId: string) => {
+    setFavorites((prev) => {
+      const next = prev.map((f) => (f.id === id ? { ...f, groupId } : f));
+      saveFavorites(next);
+      return next;
+    });
+  };
+
+  const handleAddGroup = (name: string) => {
+    const newGroup: FavoriteGroup = {
+      id: `grp_${Date.now()}`,
+      name,
+    };
+    setGroups((prev) => {
+      const next = [...prev, newGroup];
+      saveGroups(next);
+      return next;
+    });
+    setActiveGroupId(newGroup.id);
+  };
+
+  const handleDeleteGroup = (groupId: string) => {
+    setGroups((prev) => {
+      const next = prev.filter((g) => g.id !== groupId);
+      if (next.length === 0) return prev;
+      saveGroups(next);
+      const fallbackId = next[0].id;
+      setFavorites((favs) => {
+        const updated = favs.map((f) =>
+          f.groupId === groupId ? { ...f, groupId: fallbackId } : f
+        );
+        saveFavorites(updated);
+        return updated;
+      });
+      if (activeGroupId === groupId) setActiveGroupId('ALL');
+      return next;
+    });
+  };
+
+  const handleUpdateSettings = (next: AppSettings) => {
+    setSettings(next);
+    saveSettings(next);
+  };
+
+  const handleGoSearch = (prefill?: string) => {
+    if (prefill !== undefined) setSearchQuery(prefill);
+    setTab('search');
+    if (!layout.isExpanded) setSelectedRoute(null);
+  };
+
+  const handleInstallPwa = async () => {
+    if (!deferredPrompt) return;
+    await deferredPrompt.prompt();
+    await deferredPrompt.userChoice;
+    setDeferredPrompt(null);
+  };
+
+  const handleApplyPwaUpdate = () => {
+    updateSwRef.current?.(true);
+  };
+
+  const toggleQuickTheme = () => {
+    const isDarkNow = document.documentElement.classList.contains('dark');
+    handleUpdateSettings({ ...settings, theme: isDarkNow ? 'light' : 'dark' });
+  };
+
+  // Show dual-pane on unfolded Z Fold 6 / Tablet / Desktop when not in Settings
+  const showDualPane = layout.isExpanded && tab !== 'settings';
+  const showSplitDetail = showDualPane && selectedRoute !== null;
+  const showMobileDetail = !layout.isExpanded && selectedRoute !== null;
+  const showApkUpdateBanner =
+    Boolean(updateInfo?.hasUpdate) && !dismissedUpdateBanner;
+
+  const renderMainTabContent = () => {
+    switch (tab) {
+      case 'favorites':
+        return (
+          <FavoritesView
+            favorites={favorites}
+            groups={groups}
+            activeGroupId={activeGroupId}
+            settings={settings}
+            refreshTick={refreshTick}
+            isWideGrid={layout.isExpanded && !showSplitDetail}
+            onSelectGroup={setActiveGroupId}
+            onAddGroup={handleAddGroup}
+            onOpenFavorite={handleOpenFavorite}
+            onRemoveFavorite={handleRemoveFavorite}
+            onMoveFavorite={handleMoveFavorite}
+            onChangeFavoriteGroup={handleChangeFavoriteGroup}
+            onGoSearch={handleGoSearch}
+          />
+        );
+      case 'search':
+        return (
+          <SearchView
+            routes={routes}
+            catalogStatus={catalogStatus}
+            loadingCatalog={loadingCatalog}
+            query={searchQuery}
+            recentSearches={recentSearches}
+            selectedRouteId={selectedRoute?.id}
+            onQueryChange={setSearchQuery}
+            onSelectRoute={(r) => handleSelectRoute(r)}
+          />
+        );
+      case 'planner':
+        return (
+          <PlannerView
+            allRoutes={routes}
+            sharedText={sharedText}
+            onClearSharedText={() => setSharedText('')}
+            onOpenRoute={(r, stopId) => handleSelectRoute(r, stopId)}
+          />
+        );
+      case 'nearby':
+        return (
+          <NearbyView
+            allRoutes={routes}
+            settings={settings}
+            refreshTick={refreshTick}
+            onOpenRouteAtStop={(r, stopId) => handleSelectRoute(r, stopId)}
+          />
+        );
+      case 'settings':
+        return (
+          <SettingsView
+            settings={settings}
+            groups={groups}
+            catalogStatus={catalogStatus}
+            layoutInfo={layout}
+            canInstallPwa={Boolean(deferredPrompt)}
+            updateInfo={updateInfo}
+            checkingUpdate={checkingUpdate}
+            pwaUpdateReady={pwaUpdateReady}
+            onCheckUpdate={handleCheckUpdate}
+            onApplyPwaUpdate={handleApplyPwaUpdate}
+            onInstallPwa={handleInstallPwa}
+            onUpdateSettings={handleUpdateSettings}
+            onDeleteGroup={handleDeleteGroup}
+            onForceRefreshCatalog={() => fetchCatalog(true)}
+            onRestoreBackup={(data) => {
+              setGroups(data.groups);
+              setFavorites(data.favorites);
+              setSettings(data.settings);
+            }}
+          />
+        );
+    }
+  };
+
+  const tabTitles: Record<TabId, string> = {
+    favorites: '常用車站',
+    search: '搜尋路線',
+    planner: '點到點規劃',
+    nearby: '附近車站',
+    settings: '設定與更新',
+  };
+
+  return (
+    <div className="h-full w-full flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
+      {/* ======================================================
+          LEFT NAVIGATION RAIL (Z Fold 6 Unfolded / Tablet / PC)
+         ====================================================== */}
+      {layout.isExpanded && (
+        <aside className="w-[76px] shrink-0 flex flex-col items-center justify-between py-4 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 safe-top safe-bottom">
+          <div className="flex flex-col items-center gap-3 w-full">
+            {/* App Logo Mark */}
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-red-600 via-amber-500 to-emerald-600 p-[2px] shadow-md">
+              <div className="w-full h-full rounded-[14px] bg-slate-950 flex items-center justify-center">
+                <Bus className="w-5 h-5 text-amber-400" />
+              </div>
+            </div>
+
+            {/* Rail Navigation Tabs */}
+            <nav className="flex flex-col items-center gap-1 w-full px-2">
+              {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+                const active = tab === id;
+                return (
+                  <button
+                    key={id}
+                    onClick={() => setTab(id)}
+                    className={`w-full py-2 rounded-2xl flex flex-col items-center gap-1 transition ${
+                      active
+                        ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 font-bold'
+                        : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Icon className="w-5 h-5" />
+                    <span className="text-[11px]">{label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          {/* Rail Bottom Quick Controls */}
+          <div className="flex flex-col items-center gap-2">
+            <button
+              onClick={triggerManualRefresh}
+              className="w-11 h-11 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:text-amber-500 flex flex-col items-center justify-center active:scale-95 transition"
+              title="立即刷新到站時間"
+            >
+              <RefreshCw className="w-4 h-4" />
+              {settings.refreshIntervalSec > 0 && (
+                <span className="text-[10px] font-mono tabular-nums text-amber-600 dark:text-amber-400 leading-none mt-0.5">
+                  {countdown}s
+                </span>
+              )}
+            </button>
+            <button
+              onClick={toggleQuickTheme}
+              className="w-11 h-11 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center hover:text-amber-500 transition"
+              title="切換深淺色主題"
+            >
+              {settings.theme === 'light' ? (
+                <Moon className="w-4 h-4" />
+              ) : (
+                <Sun className="w-4 h-4" />
+              )}
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {/* ======================================================
+          MAIN CONTENT AREA
+         ====================================================== */}
+      <div className="flex-1 flex flex-col min-w-0 h-full">
+        {/* Top App Bar */}
+        {!showMobileDetail && (
+          <header className="shrink-0 safe-top bg-white/90 dark:bg-slate-900/90 backdrop-blur border-b border-slate-200 dark:border-slate-800">
+            <div className="h-13 px-4 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                {!layout.isExpanded && (
+                  <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-red-600 via-amber-500 to-emerald-600 flex items-center justify-center shrink-0">
+                    <Bus className="w-4 h-4 text-white" />
+                  </div>
+                )}
+                <h1 className="font-extrabold text-base tracking-tight truncate">
+                  {tabTitles[tab]}
+                </h1>
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/25 shrink-0">
+                  無廣告
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {!layout.isExpanded && (
+                  <>
+                    <button
+                      onClick={triggerManualRefresh}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 active:scale-95 transition tabular-nums"
+                      title="刷新班次"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-amber-500" />
+                      <span>
+                        {settings.refreshIntervalSec > 0
+                          ? `${countdown}s`
+                          : '刷新'}
+                      </span>
+                    </button>
+                    <button
+                      onClick={toggleQuickTheme}
+                      className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                      aria-label="切換主題"
+                    >
+                      {settings.theme === 'light' ? (
+                        <Moon className="w-4 h-4" />
+                      ) : (
+                        <Sun className="w-4 h-4" />
+                      )}
+                    </button>
+                  </>
+                )}
+                {showSplitDetail && (
+                  <button
+                    onClick={() => setSelectedRoute(null)}
+                    className="text-xs px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-amber-500 font-semibold transition"
+                  >
+                    收起右側路線
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Auto-Update Banner (PWA Service Worker or GitHub Release APK) */}
+            {pwaUpdateReady && (
+              <div className="px-4 py-2 bg-emerald-600 text-white text-xs font-bold flex items-center justify-between gap-2">
+                <span>網頁版已有新版本可用！</span>
+                <button
+                  onClick={handleApplyPwaUpdate}
+                  className="px-2.5 py-1 rounded-lg bg-white text-emerald-700 font-extrabold shrink-0"
+                >
+                  立即更新
+                </button>
+              </div>
+            )}
+
+            {showApkUpdateBanner && updateInfo && (
+              <div className="px-4 py-2 bg-amber-500 text-slate-950 text-xs font-bold flex items-center justify-between gap-2">
+                <span className="truncate">
+                  新版本 v{updateInfo.latestVersion} 已發布！
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <a
+                    href={updateInfo.apkDownloadUrl || updateInfo.releaseUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 text-amber-400 font-bold"
+                  >
+                    <Download className="w-3 h-3" />
+                    下載更新
+                  </a>
+                  <button
+                    onClick={() => setDismissedUpdateBanner(true)}
+                    className="p-1 rounded hover:bg-black/10"
+                    aria-label="關閉更新提示"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </header>
+        )}
+
+        {/* Body: Mobile Single-Pane OR Z Fold 6 Dual-Pane Master-Detail */}
+        <main className="flex-1 flex min-h-0 overflow-hidden">
+          {showMobileDetail ? (
+            <div className="w-full h-full safe-top">
+              <RouteDetailView
+                route={selectedRoute!}
+                allRoutes={routes}
+                initialStopId={selectedStopId}
+                favorites={favorites}
+                groups={groups}
+                settings={settings}
+                refreshTick={refreshTick}
+                showBackButton={true}
+                onBack={() => setSelectedRoute(null)}
+                onSelectRoute={(r) => handleSelectRoute(r)}
+                onToggleFavorite={handleToggleFavorite}
+              />
+            </div>
+          ) : showDualPane ? (
+            <>
+              {/* Master Left Pane */}
+              <div
+                className={`h-full min-h-0 ${
+                  showSplitDetail ||
+                  tab === 'search' ||
+                  tab === 'planner' ||
+                  tab === 'nearby'
+                    ? 'w-[370px] lg:w-[420px] shrink-0 border-r border-slate-200 dark:border-slate-800'
+                    : 'flex-1'
+                }`}
+              >
+                {renderMainTabContent()}
+              </div>
+
+              {/* Detail Right Pane */}
+              {(showSplitDetail ||
+                tab === 'search' ||
+                tab === 'planner' ||
+                tab === 'nearby') && (
+                <div className="flex-1 h-full min-w-0 min-h-0">
+                  {selectedRoute ? (
+                    <RouteDetailView
+                      route={selectedRoute}
+                      allRoutes={routes}
+                      initialStopId={selectedStopId}
+                      favorites={favorites}
+                      groups={groups}
+                      settings={settings}
+                      refreshTick={refreshTick}
+                      showBackButton={false}
+                      onBack={() => setSelectedRoute(null)}
+                      onSelectRoute={(r) => handleSelectRoute(r)}
+                      onToggleFavorite={handleToggleFavorite}
+                    />
+                  ) : (
+                    <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-400">
+                      <div className="w-16 h-16 rounded-3xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-center mb-4">
+                        <Bus className="w-8 h-8 text-amber-500/80" />
+                      </div>
+                      <div className="font-bold text-base text-slate-700 dark:text-slate-200">
+                        摺疊屏雙欄預覽模式
+                      </div>
+                      <p className="text-xs text-slate-400 mt-1.5 max-w-xs leading-relaxed">
+                        喺左側搜尋路線、使用點到點規劃或 Google Maps 推薦工具欄，點擊任何巴士／小巴即刻喺右側展開沿途車站同實時到站時間！
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="w-full h-full min-h-0">{renderMainTabContent()}</div>
+          )}
+        </main>
+
+        {/* ======================================================
+            BOTTOM TAB BAR (Z Fold 6 Cover Screen / Compact Mobile)
+           ====================================================== */}
+        {!layout.isExpanded && !showMobileDetail && (
+          <nav className="shrink-0 safe-bottom bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800">
+            <div className="grid grid-cols-5 h-15">
+              {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+                const active = tab === id;
+                return (
+                  <button
+                    key={id}
+                    onClick={() => setTab(id)}
+                    className={`flex flex-col items-center justify-center gap-0.5 transition ${
+                      active
+                        ? 'text-amber-600 dark:text-amber-400 font-bold'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <Icon className="w-5 h-5" />
+                    <span className="text-[10px]">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+        )}
+      </div>
+    </div>
+  );
+}
