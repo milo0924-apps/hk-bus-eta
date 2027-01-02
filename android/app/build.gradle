@@ -21,8 +21,8 @@ android {
     defaultConfig {
         applicationId "hk.personal.buseta"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 11
-        versionName "1.5.1"
+        versionCode 12
+        versionName "1.5.2"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'

@@ -15,9 +15,11 @@ import type {
   UnifiedRoute,
 } from '../types/transit';
 import {
+  fetchJointCtbEtaAtNearbyStop,
   fetchKmbMergedStopsEtas,
   findNearbyStops,
   HK_PRESET_LOCATIONS,
+  sortEtaEntries,
 } from '../services/transitApi';
 import { getUserCoords } from '../services/location';
 import { CompanyBadge, EtaRow } from './CompanyBadge';
@@ -62,8 +64,52 @@ export function NearbyView({
         next.set(stop.stopId, grouped);
         return next;
       });
-    } finally {
       setLoadingEtaStopId(null);
+
+      // Background enrichment: for any joint-operated route (like 103, 113, 170, 182),
+      // also merge live Citybus ETAs so Citybus departure slots appear right in NearbyView!
+      const jointRoutes = stop.routes.filter(
+        (r) => r.isJoint && !r.route.startsWith('N')
+      );
+      if (jointRoutes.length > 0) {
+        const ctbResults = await Promise.all(
+          jointRoutes.slice(0, 8).map(async (r) => ({
+            dirKey: `${r.route}|${r.bound}`,
+            stopId: r.stopId,
+            ctbEtas: await fetchJointCtbEtaAtNearbyStop({
+              route: r.route,
+              kmbBound: r.bound,
+              destTc: r.destTc,
+              stopLat: stop.lat,
+              stopLng: stop.lng,
+              stopNameTc: stop.nameTc,
+            }).catch(() => []),
+          }))
+        );
+
+        let anyAdded = false;
+        const enriched = new Map(grouped);
+        for (const { dirKey, stopId: bayStopId, ctbEtas } of ctbResults) {
+          if (ctbEtas.length === 0) continue;
+          anyAdded = true;
+          const prev = enriched.get(dirKey);
+          const prevTimed = (prev?.etas || []).filter((e) => e.minutes !== null);
+          const mergedEtas = [...prevTimed, ...ctbEtas].sort(sortEtaEntries);
+          enriched.set(dirKey, {
+            stopId: prev?.stopId || bayStopId,
+            etas: mergedEtas,
+          });
+        }
+        if (anyAdded) {
+          setStopEtas((prev) => {
+            const next = new Map(prev);
+            next.set(stop.stopId, enriched);
+            return next;
+          });
+        }
+      }
+    } finally {
+      setLoadingEtaStopId((cur) => (cur === stop.stopId ? null : cur));
     }
   }, []);
 
@@ -295,106 +341,115 @@ export function NearbyView({
 
                 {isExpanded && (
                   <div className="px-3.5 pb-3.5 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
-                    {isLoadingEta ? (
+                    {isLoadingEta && !grouped ? (
                       <div className="py-2 flex items-center gap-2 text-xs text-slate-400">
                         <Loader2 className="w-4 h-4 animate-spin text-amber-500" />
                         <span>正在載入此站所有實時班次...</span>
                       </div>
-                    ) : grouped && grouped.size > 0 ? (
-                      Array.from(grouped.entries())
-                        .filter(([key]) => {
-                          if (stop.routes.length === 0) return true;
-                          const [rn, bd, st] = key.split('|');
-                          return stop.routes.some(
-                            (r) => r.route === rn && r.bound === bd && r.serviceType === st
-                          );
-                        })
-                        .map(([key, { stopId: bayStopId, etas }]) => {
-                        const [routeNum, bound, serviceType] = key.split('|');
-                        const matchedRoute = allRoutes.find(
-                          (r) =>
-                            r.route === routeNum &&
-                            (r.co === 'KMB' || r.co === 'LWB') &&
-                            r.bound === bound &&
-                            r.serviceType === serviceType
-                        );
-                        const origTc = matchedRoute?.origTc || '';
-                        const destTc = matchedRoute?.destTc || etas[0]?.destTc || '';
-
-                        return (
-                          <div
-                            key={key}
-                            onClick={() => {
-                              if (matchedRoute) {
-                                onOpenRouteAtStop(matchedRoute, bayStopId);
-                              }
-                            }}
-                            className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition"
-                          >
-                            <div className="flex items-center gap-2 mb-1">
-                              <span className="font-black text-lg tabular-nums text-slate-900 dark:text-white leading-none">
-                                {routeNum}
-                              </span>
-                              <CompanyBadge
-                                co={etas[0].co}
-                                isJoint={matchedRoute?.isJoint}
-                                compact
-                              />
-                            </div>
-                            {/* Clear Point-to-Point Origin -> Destination */}
-                            <div className="flex items-center gap-1 text-xs text-slate-600 dark:text-slate-300 mb-1.5">
-                              {origTc && (
-                                <>
-                                  <span className="truncate">{origTc}</span>
-                                  <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
-                                </>
-                              )}
-                              <span className="font-bold text-slate-900 dark:text-white truncate">
-                                {destTc}
-                              </span>
-                            </div>
-                            {etas.slice(0, 2).map((e, i) => (
-                              <EtaRow
-                                key={i}
-                                entry={e}
-                                showRemarks={settings.showRemarks}
-                                primary={i === 0}
-                              />
-                            ))}
-                          </div>
-                        );
-                      })
                     ) : stop.routes.length > 0 ? (
-                      <div className="space-y-1.5">
-                        <div className="text-[11px] text-slate-400">
-                          現時暫無即時班次，可點選路線查看更表及尾班車：
-                        </div>
-                        {stop.routes.slice(0, 12).map((r) => {
+                      (() => {
+                        // Always keep EVERY route serving this stop visible (never hide 103 during Citybus slots!),
+                        // showing routes with live upcoming buses first, followed by others cleanly.
+                        const items = stop.routes.map((r) => {
+                          const dirKey = `${r.route}|${r.bound}`;
+                          const etaBundle = grouped?.get(dirKey);
+                          const etas = etaBundle?.etas || [];
+                          const hasLiveTimed = etas.some((e) => e.minutes !== null);
+                          return {
+                            routeItem: r,
+                            bayStopId: etaBundle?.stopId || r.stopId,
+                            etas,
+                            hasLiveTimed,
+                          };
+                        });
+
+                        items.sort((a, b) => {
+                          if (a.hasLiveTimed !== b.hasLiveTimed) {
+                            return a.hasLiveTimed ? -1 : 1;
+                          }
+                          return 0;
+                        });
+
+                        return items.map(({ routeItem: r, bayStopId, etas, hasLiveTimed }) => {
                           const matchedRoute = allRoutes.find(
                             (ar) =>
                               ar.route === r.route &&
                               (ar.co === 'KMB' || ar.co === 'LWB') &&
                               ar.bound === r.bound &&
                               ar.serviceType === r.serviceType
-                          );
+                          ) ||
+                            allRoutes.find(
+                              (ar) =>
+                                ar.route === r.route &&
+                                (ar.co === 'KMB' || ar.co === 'LWB') &&
+                                ar.bound === r.bound
+                            );
+                          const origTc = r.origTc || matchedRoute?.origTc || '';
+                          const destTc = r.destTc || matchedRoute?.destTc || etas[0]?.destTc || '';
+
                           return (
-                            <button
-                              key={`${r.route}-${r.bound}-${r.serviceType}`}
-                              onClick={() =>
-                                matchedRoute && onOpenRouteAtStop(matchedRoute, r.stopId)
-                              }
-                              className="w-full text-left px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2 text-xs"
+                            <div
+                              key={`${r.route}|${r.bound}|${r.destTc}`}
+                              onClick={() => {
+                                if (matchedRoute) {
+                                  onOpenRouteAtStop(matchedRoute, bayStopId);
+                                }
+                              }}
+                              className={`p-2.5 rounded-xl cursor-pointer transition ${
+                                hasLiveTimed
+                                  ? 'bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                  : 'bg-slate-50/50 dark:bg-slate-800/30 hover:bg-slate-100 dark:hover:bg-slate-800/60 opacity-80'
+                              }`}
                             >
-                              <span className="font-black text-sm tabular-nums text-slate-900 dark:text-white w-12 shrink-0">
-                                {r.route}
-                              </span>
-                              <span className="text-slate-600 dark:text-slate-300 truncate">
-                                {r.origTc ? `${r.origTc} → ${r.destTc}` : `往 ${r.destTc}`}
-                              </span>
-                            </button>
+                              <div className="flex items-center justify-between gap-2 mb-1">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="font-black text-lg tabular-nums text-slate-900 dark:text-white leading-none">
+                                    {r.route}
+                                  </span>
+                                  <CompanyBadge
+                                    co={r.co}
+                                    isJoint={r.isJoint ?? matchedRoute?.isJoint}
+                                    compact
+                                  />
+                                </div>
+                                {!hasLiveTimed && (
+                                  <span className="text-[11px] text-slate-400 shrink-0">
+                                    {etas[0]?.remarkTc ||
+                                      (r.isJoint
+                                        ? '點擊查九巴＋城巴班次'
+                                        : '暫無即時班次')}
+                                  </span>
+                                )}
+                              </div>
+                              {/* Clear Point-to-Point Origin -> Destination */}
+                              <div className="flex items-center gap-1 text-xs text-slate-600 dark:text-slate-300 mb-1">
+                                {origTc && (
+                                  <>
+                                    <span className="truncate">{origTc}</span>
+                                    <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
+                                  </>
+                                )}
+                                <span className="font-bold text-slate-900 dark:text-white truncate">
+                                  {destTc}
+                                </span>
+                              </div>
+                              {hasLiveTimed &&
+                                etas
+                                  .filter((e) => e.minutes !== null)
+                                  .slice(0, 3)
+                                  .map((e, i) => (
+                                    <EtaRow
+                                      key={`${e.co}-${e.etaIso}-${i}`}
+                                      entry={e}
+                                      showCompany={Boolean(r.isJoint)}
+                                      showRemarks={settings.showRemarks}
+                                      primary={i === 0}
+                                    />
+                                  ))}
+                            </div>
                           );
-                        })}
-                      </div>
+                        });
+                      })()
                     ) : (
                       <div className="py-2 text-xs text-slate-400">
                         此站現時暫無實時到站資料。

@@ -1143,8 +1143,27 @@ export async function findNearbyStops(
     const boardingSet = new Set(
       rawRoutes.filter((r) => !r.isLastStop).map((r) => r.route)
     );
-    const cleaned = rawRoutes
-      .filter((r) => !(r.isLastStop && boardingSet.has(r.route)))
+    const filtered = rawRoutes.filter(
+      (r) => !(r.isLastStop && boardingSet.has(r.route))
+    );
+
+    // Deduplicate identical (route + bound + origTc + destTc) variants (e.g. 170 serviceType 1 & 2)
+    const dedupMap = new Map<
+      string,
+      NearbyStopItem['routes'][number] & { isLastStop: boolean }
+    >();
+    for (const r of filtered) {
+      const dedupKey = `${r.route}|${r.bound}|${r.origTc}|${r.destTc}`;
+      const existing = dedupMap.get(dedupKey);
+      if (
+        !existing ||
+        (r.serviceType === '1' && existing.serviceType !== '1')
+      ) {
+        dedupMap.set(dedupKey, r);
+      }
+    }
+
+    const cleaned = Array.from(dedupMap.values())
       .map(({ isLastStop: _omit, ...rest }) => rest)
       .sort((a, b) => compareRouteNumbers(a.route, b.route));
 
@@ -1208,7 +1227,8 @@ export async function fetchKmbStopAllEtas(
 
 /**
  * Fetch live ETAs across ALL merged bay stopIds of a station in parallel,
- * returning a merged map of routeKey -> { stopId, etas }.
+ * returning a merged map keyed by `route|bound` (combining all service types so
+ * deduplicated routes like 170 never miss ETAs, and preserving remark-only entries!).
  */
 export async function fetchKmbMergedStopsEtas(
   stopIds: string[]
@@ -1223,28 +1243,138 @@ export async function fetchKmbMergedStopsEtas(
 
   const merged = new Map<string, { stopId: string; etas: EtaEntry[] }>();
   for (const { stopId, map } of perBay) {
-    for (const [key, etas] of map.entries()) {
+    for (const [fullKey, etas] of map.entries()) {
+      const [routeNum, dir] = fullKey.split('|');
+      const dirKey = `${routeNum}|${dir}`;
       const timed = etas.filter((e) => e.minutes !== null);
-      if (timed.length === 0) continue;
-      const existing = merged.get(key);
+      const effective = timed.length > 0 ? timed : etas;
+      if (effective.length === 0) continue;
+
+      const existing = merged.get(dirKey);
       if (!existing) {
-        merged.set(key, { stopId, etas: timed });
+        merged.set(dirKey, { stopId, etas: effective });
       } else {
-        // Keep the bay with the soonest valid departure
-        const curMin = existing.etas[0]?.minutes ?? 999;
-        const newMin = timed[0]?.minutes ?? 999;
-        if (newMin < curMin) {
-          merged.set(key, { stopId, etas: timed });
+        const curTimed = existing.etas.filter((e) => e.minutes !== null);
+        if (timed.length > 0 && curTimed.length === 0) {
+          merged.set(dirKey, { stopId, etas: timed });
+        } else if (timed.length > 0 && curTimed.length > 0) {
+          // Deduplicate identical etaIso timestamps across service types 1 & 2
+          const byIso = new Map<string, EtaEntry>();
+          for (const e of [...curTimed, ...timed]) {
+            const k = `${e.co}|${e.etaIso || e.minutes}`;
+            if (!byIso.has(k)) byIso.set(k, e);
+          }
+          const combined = Array.from(byIso.values()).sort(sortEtaEntries);
+          const soonestNew = timed[0]?.minutes ?? 999;
+          const soonestCur = curTimed[0]?.minutes ?? 999;
+          merged.set(dirKey, {
+            stopId: soonestNew < soonestCur ? stopId : existing.stopId,
+            etas: combined,
+          });
         }
       }
     }
   }
 
-  // Sort merged entries cleanly by route number
   const sortedEntries = Array.from(merged.entries()).sort(([kA], [kB]) =>
     compareRouteNumbers(kA.split('|')[0], kB.split('|')[0])
   );
   return new Map(sortedEntries);
+}
+
+/**
+ * Resolve & cache paired Citybus stop ID + direction for a joint route at a nearby stop,
+ * then fetch live Citybus ETA so joint routes (like 103) show Citybus buses right inside NearbyView!
+ */
+export async function fetchJointCtbEtaAtNearbyStop(params: {
+  route: string;
+  kmbBound: BoundDir;
+  destTc: string;
+  stopLat: number;
+  stopLng: number;
+  stopNameTc: string;
+}): Promise<EtaEntry[]> {
+  const pairCacheKey = `nearby_ctb_pair_${params.route}_${params.kmbBound}_${normalizeStopName(params.stopNameTc)}`;
+  let pair = (
+    await cacheGet<{ ctbStopId: string; ctbDir: BoundDir } | null>(pairCacheKey)
+  )?.value;
+
+  if (pair === undefined) {
+    pair = null;
+    try {
+      const [outRes, inRes] = await Promise.all([
+        fetchJson<{ data: { seq: number; stop: string }[] }>(
+          `${CTB_BASE}/route-stop/CTB/${encodeURIComponent(params.route)}/outbound`,
+          12000
+        ).catch(() => ({ data: [] })),
+        fetchJson<{ data: { seq: number; stop: string }[] }>(
+          `${CTB_BASE}/route-stop/CTB/${encodeURIComponent(params.route)}/inbound`,
+          12000
+        ).catch(() => ({ data: [] })),
+      ]);
+
+      // Check CTB route info to align direction with KMB's destTc
+      const destNorm = normalizeStopName(params.destTc);
+      const outIds = (outRes.data || []).sort((a, b) => a.seq - b.seq).map((r) => r.stop);
+      const inIds = (inRes.data || []).sort((a, b) => a.seq - b.seq).map((r) => r.stop);
+      const lastProbeIds = [outIds[outIds.length - 1], inIds[inIds.length - 1]].filter(
+        Boolean
+      ) as string[];
+      const lastMeta = await fetchCtbStopsBatch(lastProbeIds);
+
+      let candidateDirs: { dir: BoundDir; ids: string[] }[] = [
+        { dir: 'O', ids: outIds },
+        { dir: 'I', ids: inIds },
+      ];
+      if (destNorm.length >= 2) {
+        const outLast = lastMeta.get(outIds[outIds.length - 1]);
+        const inLast = lastMeta.get(inIds[inIds.length - 1]);
+        const outMatch =
+          outLast &&
+          (normalizeStopName(outLast.nameTc).includes(destNorm.slice(0, 2)) ||
+            destNorm.includes(normalizeStopName(outLast.nameTc).slice(0, 2)));
+        const inMatch =
+          inLast &&
+          (normalizeStopName(inLast.nameTc).includes(destNorm.slice(0, 2)) ||
+            destNorm.includes(normalizeStopName(inLast.nameTc).slice(0, 2)));
+        if (outMatch && !inMatch) candidateDirs = [{ dir: 'O', ids: outIds }];
+        else if (inMatch && !outMatch) candidateDirs = [{ dir: 'I', ids: inIds }];
+      }
+
+      const targetName = normalizeStopName(params.stopNameTc);
+      let bestDist = 280;
+      for (const { dir, ids } of candidateDirs) {
+        if (ids.length === 0) continue;
+        const metaMap = await fetchCtbStopsBatch(ids);
+        for (const id of ids) {
+          const m = metaMap.get(id);
+          if (!m) continue;
+          const dist = haversineMeters(params.stopLat, params.stopLng, m.lat, m.lng);
+          const mNorm = normalizeStopName(m.nameTc);
+          const nameHit =
+            targetName.length >= 2 &&
+            mNorm.length >= 2 &&
+            (mNorm === targetName || mNorm.includes(targetName) || targetName.includes(mNorm));
+          const eff = nameHit && dist < 450 ? dist * 0.35 : dist;
+          if (eff < bestDist) {
+            bestDist = eff;
+            pair = { ctbStopId: m.stopId, ctbDir: dir };
+          }
+        }
+      }
+    } catch {
+      pair = null;
+    }
+    await cacheSet(pairCacheKey, pair, TTL_7D);
+  }
+
+  if (!pair) return [];
+  const ctbEtas = await fetchCtbStopEta(
+    pair.ctbStopId,
+    params.route,
+    pair.ctbDir
+  ).catch(() => []);
+  return ctbEtas.filter((e) => e.minutes !== null);
 }
 
 export const HK_PRESET_LOCATIONS = [
